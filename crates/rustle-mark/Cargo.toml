@@ -1,0 +1,11 @@
+[package]
+name = "rustle-mark"
+description = "The Rustle app mark, drawn in code at any size"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
