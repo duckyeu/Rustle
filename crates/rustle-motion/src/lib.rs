@@ -5,6 +5,8 @@
 
 mod spring;
 mod swoosh;
+mod whirl;
 
 pub use spring::{Motion, Spring};
 pub use swoosh::{Backdrop, GUST_LEAVES, Item, LeafPose, RIBBONS, Swoosh, SwooshFrame};
+pub use whirl::{STRANDS, Strand, WHIRL_LEAVES, Whirl};

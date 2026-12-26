@@ -1,0 +1,31 @@
+[package]
+name = "rustle-app"
+description = "Rustle: a fast music player for Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustle"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustle-core = { path = "../rustle-core" }
+rustle-engine = { path = "../rustle-engine" }
+rustle-mark = { path = "../rustle-mark" }
+rustle-motion = { path = "../rustle-motion" }
+rustle-spotify = { path = "../rustle-spotify" }
+rustle-win = { path = "../rustle-win" }
+eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu"] }
+egui_system_font_provider = "=0.38.1"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = { version = "=0.38.1", features = ["wgpu", "snapshot", "eframe"] }

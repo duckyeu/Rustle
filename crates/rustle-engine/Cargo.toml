@@ -1,0 +1,26 @@
+[package]
+name = "rustle-engine"
+description = "The engines that make the sound, or pretend to"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustle-core = { path = "../rustle-core" }
+serde_json = "1"
+tungstenite = "0.30"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }

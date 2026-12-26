@@ -59,6 +59,26 @@ nobody has to relearn where things are. The drawing of it is Rustle's own.
 - **Bottom:** player bar with track, transport, seek, volume and output device.
 - **Mini player:** a separate always-on-top window.
 
+### Familiar to use, original to look at
+
+Someone who has used Spotify for years should find everything on the first try, and
+should also see at a glance that this is a different app.
+
+Familiar, because it is how people already work with a music library:
+
+- dark by default, with the library always in reach on the left
+- filter chips, a text filter and sorting above the library list
+- Home as shelves of covers; at most 20 items per shelf, with a way to see the rest
+- album, artist and playlist pages with a large header and one main play button
+- song lists with number, title, artist, album, date added and length, which can be
+  sorted, resized, multi-selected and dragged
+- now playing and queue in one side panel, and the player across the bottom
+- the usual keys: Space, Ctrl+K, Ctrl+L, Ctrl+F, Ctrl+S, Ctrl+R, Ctrl+N, M
+
+Rustle's own, without exception: name, mark, icons, colors, shapes, type, spacing,
+motion and every word on screen. Never trace, sample or rebuild Spotify's artwork,
+icons or screens, and do not work from screenshots of them.
+
 Shape: panels float on the window background with 14 px corners and an 8 px gap.
 Controls use 10 px corners. Transport buttons are rounded squares rather than
 circles. One accent color at a time; everything else stays quiet.
@@ -83,5 +103,60 @@ directly instead of a cross-platform layer:
    filters and selection.
 3. **Everything is reachable from the keyboard**, with a visible focus ring.
 4. **Say what happened.** Every failure has a plain sentence and a next step.
-5. **Motion explains, never decorates.** Short transitions, and a reduced-motion
-   setting that turns them off.
+5. **Movement feels alive and never makes anyone wait.** See below.
+
+## Motion
+
+Sleek and physical: things glide, lean and settle instead of blinking in and out.
+The DJ's entrance comes from `rustle-motion`, everything else from `anim.rs` and
+`flight.rs` in the app, so the whole window moves in one style.
+
+- **Springs, not fixed durations.** Anything can be interrupted at any moment and
+  carries its speed into the new direction. Nothing ever jumps or has to finish first.
+- **Three speeds.** `quick` for hover, press and focus. `smooth` for pages, panels and
+  lists. `lively` only for moments that deserve attention, such as a new like.
+- **Input is never blocked.** A page can be used while it is still arriving.
+- **Idle means idle.** The window redraws only while something moves.
+- **Artwork keeps its shape.** Covers appear and move with their surroundings, but are
+  never spun, stretched, blurred or cropped.
+- **Things go somewhere.** A cover flies from its card to its place on the page that it
+  opens, and from a song to the queue. Songs that are sorted, moved or removed glide to
+  their new places. A new song pushes the old cover away, from the side it comes from.
+- **Music is visible, silence is calm.** The line of the song waves while it plays. It
+  lies flat in a pause, and while another window is in front.
+- **Surfaces notice the pointer.** A soft light follows it over cards and rows, and every
+  kind of button answers a press in its own way.
+- **A start without waiting.** The three leaves unfold in the empty window and fly to
+  their corner while everything slides to its place. It takes a second, happens once, and
+  nothing waits for it.
+- **Reduced motion.** When animations are turned off in Windows, or in Rustle's own
+  settings, movement becomes a short fade.
+
+### The DJ swoosh
+
+Rustle's signature moment, and the biggest animation in the app. Pressing the DJ
+button in the player bar releases a gust of wind:
+
+1. The button dips under the press and glows.
+2. A wave rises out of it and sweeps across the window, steeper in front than behind,
+   led by three ribbons in apricot, copper and rust, with loose leaves flying ahead.
+3. The page behind shrinks a little and darkens. Title and player bar stay in place.
+4. The three leaves of the Rustle mark are carried in and settle on the DJ stage,
+   where they become the DJ's voice meter.
+5. The DJ's text and controls follow one after another.
+
+It takes a little over half a second. Closing is quicker, and the wave falls back into
+the button. Pressing again halfway turns the whole scene around.
+
+`cargo run --release -p rustle-motion --example preview` renders it without the app.
+
+## Statistics
+
+- What was heard in Rustle is counted on this PC and sent nowhere. Spotify's own ranking
+  and the library are shown apart from it, and each part says where its numbers are from.
+- One number leads, charts follow. Every chart counts one thing, so it has one color,
+  one axis, and no legend that somebody would have to learn.
+- The values that matter are written out. The pointer adds details, but nothing can only
+  be read with it, and a screen reader hears the same.
+- Whole percent add up to 100. What is only estimated is called "about".
+- Everything that has a name leads to its page.

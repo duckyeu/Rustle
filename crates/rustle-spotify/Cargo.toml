@@ -1,0 +1,25 @@
+[package]
+name = "rustle-spotify"
+description = "Sign-in and the listener's Spotify library for Rustle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustle-core = { path = "../rustle-core" }
+rustle-win = { path = "../rustle-win" }
+bytes = "1"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+librespot-core = { package = "spotify-player-librespot-core", version = "=0.8.1", default-features = false, features = ["native-tls"] }
+librespot-oauth = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
+librespot-protocol = { version = "=0.8.0", default-features = false }
+protobuf = "3"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

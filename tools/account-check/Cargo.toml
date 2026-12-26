@@ -1,0 +1,19 @@
+[package]
+name = "rustle-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+librespot-core = { package = "spotify-player-librespot-core", version = "=0.8.1", default-features = false, features = ["native-tls"] }
+librespot-audio = { package = "spotify-player-librespot-audio", version = "=0.8.1", default-features = false, features = ["native-tls"] }
+librespot-metadata = { package = "spotify-player-librespot-metadata", version = "=0.8.1", default-features = false, features = ["native-tls"] }
+librespot-oauth = { version = "=0.8.0", default-features = false, features = ["native-tls"] }
+librespot-protocol = { version = "=0.8.0", default-features = false }
+log = "0.4"
+protobuf = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+# Stands on its own, outside the workspace of the app.
+[workspace]

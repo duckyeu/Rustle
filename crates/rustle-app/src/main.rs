@@ -1,0 +1,229 @@
+//! Rustle: a fast music player for Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod anim;
+mod app;
+mod browse;
+mod charts;
+mod demo;
+mod dialog;
+mod discover;
+mod dj;
+mod flight;
+mod friends;
+mod lyrics;
+mod menu;
+mod moods;
+mod playback;
+mod qr;
+mod queue;
+mod settings;
+#[cfg(test)]
+mod shots;
+mod sky;
+mod statistics;
+mod stats;
+mod theme;
+mod ui;
+mod whirl;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui::{self, UserAttentionType, ViewportCommand};
+use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use rustle_core::Uri;
+use rustle_win::backdrop::{self, Material, WindowStyle};
+use rustle_win::host::{Host, HostConfig, IconImage};
+use rustle_win::media::{MediaControls, NowPlaying, PlaybackState};
+use rustle_win::taskbar::Taskbar;
+use rustle_win::{SystemEvent, identity, instance};
+
+use app::{App, Msg};
+
+/// The parts of Windows around the window. Each one may be missing without harm.
+struct Shell {
+    host: Option<Host>,
+    media: Option<MediaControls>,
+    taskbar: Option<Taskbar>,
+    shown: (Option<Uri>, bool, u64),
+}
+
+impl Shell {
+    fn attach(window: isize, app: &App, instance: &str) -> Self {
+        let post = app.post();
+        let sink: rustle_win::EventSink = Arc::new(move |event| post.send(Msg::System(event)));
+        let style = WindowStyle { dark: true, material: Material::Solid, border: [0x3A, 0x31, 0x2C] };
+        backdrop::apply(window, style);
+        let tray = HostConfig {
+            instance: instance.into(),
+            tray_icon: Some(IconImage { size: 32, rgba: rustle_mark::render(32) }),
+            tooltip: "Rustle".into(),
+        };
+        Self {
+            host: Host::start(tray, sink.clone()).ok(),
+            media: MediaControls::attach(window, sink.clone()).ok(),
+            taskbar: Taskbar::attach(window, 32, [0xF6, 0xEF, 0xEA], sink).ok(),
+            shown: (None, false, u64::MAX),
+        }
+    }
+
+    /// Tells Windows what is playing, but only what has changed.
+    fn update(&mut self, app: &App) {
+        let track = app.queue.current();
+        let state = (track.map(|track| track.uri), app.playing, app.position().as_secs());
+        if state == self.shown {
+            return;
+        }
+        let before = std::mem::replace(&mut self.shown, state);
+        if let Some(track) = track.filter(|_| before.0 != state.0) {
+            let artist = track.artist_line();
+            let playing = NowPlaying { title: &track.name, artist: &artist, album: &track.album.name, cover: None };
+            let _ = self.media.as_ref().map(|media| media.set_track(&playing));
+            if let Some(host) = &self.host {
+                host.set_tooltip(format!("{} - {artist}", track.name));
+            }
+        }
+        if before.1 != state.1 || before.0 != state.0 {
+            let playback = match (state.1, track) {
+                (true, _) => PlaybackState::Playing,
+                (false, Some(_)) => PlaybackState::Paused,
+                (false, None) => PlaybackState::Stopped,
+            };
+            let _ = self.media.as_ref().map(|media| media.set_state(playback));
+            self.host.iter().for_each(|host| host.set_playing(state.1));
+            self.taskbar.iter().for_each(|taskbar| taskbar.set_playing(state.1));
+        }
+        let length = app.length();
+        if !length.is_zero() {
+            let _ = self.media.as_ref().map(|media| media.set_position(app.position(), length));
+            let part = app.position().as_secs_f32() / length.as_secs_f32();
+            self.taskbar.iter().for_each(|taskbar| taskbar.set_progress(Some(part)));
+        }
+    }
+}
+
+struct Rustle {
+    app: App,
+    /// Started together with Windows.
+    minimized: bool,
+    shell: Option<Shell>,
+    /// Tells copies of Rustle apart that may run at the same time.
+    instance: &'static str,
+}
+
+impl Rustle {
+    /// The window closes once the wind has taken everything along. Whoever asks for it a
+    /// second time is in a hurry.
+    fn close(&mut self, ctx: &egui::Context, hidden: bool) {
+        let asked = ctx.input(|input| input.viewport().close_requested());
+        let show = &mut self.app.show;
+        if asked && !show.is_leaving() && !hidden && !self.app.reduced {
+            show.leave();
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.request_repaint();
+        } else if !asked && (show.is_gone() || hidden && show.is_leaving()) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for Rustle {
+    /// Everything that goes on without being seen. While the window is minimized, only this
+    /// part still runs.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.shell.is_none()
+            && let Ok(handle) = frame.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            self.shell = Some(Shell::attach(handle.hwnd.get(), &self.app, self.instance));
+        }
+        if std::mem::take(&mut self.minimized) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        let (time, hidden) = ctx.input(|input| (input.time, input.viewport().minimized == Some(true)));
+        for event in self.app.receive() {
+            match event {
+                SystemEvent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                SystemEvent::ShowWindow | SystemEvent::Launched(_) => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+                }
+                event => self.app.system(&event, time),
+            }
+        }
+        self.close(ctx, hidden);
+        if let Some(shell) = &mut self.shell {
+            shell.update(&self.app);
+        }
+        if hidden && self.app.playing {
+            // The taskbar still shows how far the song is.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        ui::draw(&mut self.app, ui);
+    }
+
+    /// Seen for a moment at the edges when the window grows.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        theme::WINDOW.to_normalized_gamma_f32()
+    }
+
+    fn on_exit(&mut self) {
+        self.app.leave();
+    }
+}
+
+/// DirectX 12 only: starting Vulkan as well, just to compare them, costs a lot of memory.
+/// The small buffers are plenty for an interface that is mostly text and covers.
+fn graphics() -> WgpuConfiguration {
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+    let describe = setup.device_descriptor.clone();
+    setup.device_descriptor = Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..describe(adapter)
+    });
+    WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
+}
+
+fn main() -> eframe::Result {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let is_demo = arguments.iter().any(|argument| argument == "--demo");
+    let minimized = arguments.iter().any(|argument| argument == "--minimized");
+    // The demo may run beside the real one.
+    let instance = if is_demo { "Rustle demo" } else { "Rustle" };
+    let _only = match instance::claim(instance) {
+        Ok(None) => {
+            instance::forward(instance, &arguments, Duration::from_secs(3));
+            return Ok(());
+        }
+        claimed => claimed.ok().flatten(),
+    };
+    let _ = identity::register(identity::APP_ID, "Rustle", None);
+    let folder = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from).join("Rustle");
+    let _ = std::fs::create_dir_all(&folder);
+    let icon = egui::IconData { rgba: rustle_mark::render(64), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Rustle")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_icon(icon),
+        wgpu_options: graphics(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Rustle",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(Rustle { app: App::new(&cc.egui_ctx, folder, is_demo), minimized, shell: None, instance }))
+        }),
+    )
+}

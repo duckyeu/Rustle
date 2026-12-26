@@ -9,7 +9,9 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
@@ -27,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
     WM_HOTKEY, WM_NCCREATE, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkey::Hotkey;
 use crate::instance::{self, LAUNCH_TAG};
@@ -151,6 +153,7 @@ fn run(
         Ok(icon) => icon,
         Err(error) => return drop(ready.send(Err(error))),
     };
+    darken_menus();
     let state = State {
         sink,
         inbox,
@@ -422,6 +425,29 @@ impl State {
     }
 }
 
+/// Makes the menus of this process dark, whatever Windows itself is set to, because Rustle
+/// is always dark. Windows has no documented way to do that. These two functions without a
+/// name are what other programs use, and without them the menu simply stays light.
+fn darken_menus() {
+    const FORCE_DARK: i32 = 2;
+    // SAFETY: the library is part of Windows and stays loaded. The functions have had these
+    // numbers and signatures since Windows 10 1903, and older versions have none there.
+    unsafe {
+        let Ok(theme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        let numbered = |number: usize| GetProcAddress(theme, PCSTR(number as *const u8));
+        let (Some(set_mode), Some(flush)) = (numbered(135), numbered(136)) else {
+            return;
+        };
+        let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+        let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+        set_mode(FORCE_DARK);
+        flush();
+    }
+}
+
 /// An icon handle that frees itself.
 pub(crate) struct Icon(pub(crate) HICON);
 
@@ -488,6 +514,45 @@ mod tests {
     use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    /// Shows the menu for a moment, so it only runs when asked for.
+    #[test]
+    #[ignore = "opens a menu on the desktop"]
+    fn the_menu_is_dark() {
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowRect, GetWindowThreadProcessId, WM_CANCELMODE,
+        };
+        let (host, _, _events) = host("dark");
+        let window = HWND(host.window as *mut _);
+        // SAFETY: only messages to our own window, and reading what is on the screen.
+        let colors = unsafe {
+            let at = WPARAM(200 | 200 << 16);
+            PostMessageW(Some(window), WM_TRAY, at, LPARAM(WM_CONTEXTMENU as isize)).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+            let mut menu = HWND::default();
+            loop {
+                menu = FindWindowExW(None, Some(menu), w!("#32768"), None).expect("a menu");
+                let mut owner = 0;
+                GetWindowThreadProcessId(menu, Some(&mut owner));
+                if owner == std::process::id() {
+                    break;
+                }
+            }
+            let mut place = Default::default();
+            GetWindowRect(menu, &mut place).unwrap();
+            let screen = GetDC(None);
+            let x = place.right - 14;
+            let colors: Vec<u32> = (1..8)
+                .map(|i| GetPixel(screen, x, place.top + (place.bottom - place.top) * i / 8).0)
+                .collect();
+            ReleaseDC(None, screen);
+            PostMessageW(Some(window), WM_CANCELMODE, WPARAM(0), LPARAM(0)).unwrap();
+            colors
+        };
+        let dark = |color: &u32| color.to_le_bytes()[..3].iter().all(|part| *part < 90);
+        assert!(colors.iter().all(dark), "{colors:x?}");
+    }
 
     /// A host without a tray icon, so tests show nothing on the desktop.
     fn host(name: &str) -> (Host, String, mpsc::Receiver<SystemEvent>) {

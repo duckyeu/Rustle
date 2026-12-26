@@ -18,6 +18,8 @@ const SPREAD: f32 = 0.85;
 /// How far the crest travels sideways while it rises. This is what makes the edge
 /// sweep in an arc instead of rising like a shutter.
 const DRIFT: f32 = 0.42;
+/// How much gentler the slope behind the crest is than the one in front of it.
+const TAIL: f32 = 0.66;
 
 #[derive(Debug, Clone)]
 pub struct Swoosh {
@@ -52,7 +54,7 @@ impl Swoosh {
         self.reduced = reduced;
         let spring = match (reduced, open) {
             (true, _) => Spring::new(0.18, 0.0),
-            (false, true) => Spring::new(0.72, 0.14),
+            (false, true) => Spring::new(0.80, 0.14),
             // Leaving is quicker than arriving: the listener has already decided.
             (false, false) => Spring::new(0.50, 0.0),
         };
@@ -160,7 +162,8 @@ impl SwooshFrame {
         }
     }
 
-    /// Content arrives one after another, once there is a stage to stand on.
+    /// Content arrives one after another, once there is a stage to stand on. The first
+    /// eight items, 0 to 7, have all arrived when the stage is open.
     pub fn item(&self, index: usize) -> Item {
         if self.reduced {
             return Item {
@@ -168,7 +171,7 @@ impl SwooshFrame {
                 offset: 0.0,
             };
         }
-        let arrived = smooth((self.progress - 0.60 - 0.055 * index as f32) / 0.30);
+        let arrived = smooth((self.progress - 0.46 - 0.04 * index as f32) / 0.26);
         Item {
             opacity: arrived,
             offset: 1.0 - arrived - self.settling(),
@@ -179,11 +182,11 @@ impl SwooshFrame {
     pub fn gust_leaf(&self, index: usize) -> LeafPose {
         let [a, b, c, d] = scatter(index);
         let gust = if self.reduced { 0.0 } else { self.gust() };
-        let along = smooth(self.progress);
+        let along = smooth(self.progress * 1.5);
         let x = self.origin + (0.04 + 0.92 * a - self.origin) * along;
         LeafPose {
             x: x + 0.025 * (TAU * (self.progress * 1.5 + b)).sin(),
-            y: self.wave(self.progress, x) + gust * (0.03 + 0.20 * b),
+            y: self.wave(self.progress, x) + gust * (0.11 + 0.24 * b),
             angle: 0.9 * self.wind() + (c - 0.5) * 2.2 + self.progress * (2.0 + 3.0 * d),
             size: 0.55 + 0.7 * c,
             opacity: gust.powf(0.7),
@@ -235,7 +238,9 @@ impl SwooshFrame {
 
     fn wave(&self, progress: f32, x: f32) -> f32 {
         let crest = (self.origin + self.wind() * DRIFT * progress).clamp(0.0, 1.0);
-        let lag = rounded((x - crest).abs()) / rounded(crest.max(1.0 - crest));
+        let ahead = (x - crest) * self.wind();
+        let slope = if ahead > 0.0 { 1.0 } else { TAIL };
+        let lag = slope * rounded(ahead.abs()) / rounded(crest.max(1.0 - crest));
         smooth(progress * (1.0 + SPREAD) - SPREAD * lag)
     }
 }
@@ -252,7 +257,7 @@ fn smooth(amount: f32) -> f32 {
 }
 
 /// Four numbers from 0 to 1 that look random but are the same every time.
-fn scatter(index: usize) -> [f32; 4] {
+pub(crate) fn scatter(index: usize) -> [f32; 4] {
     let mut state = (index as u32 + 1).wrapping_mul(0x9E37_79B9);
     std::array::from_fn(|_| {
         state ^= state >> 15;
@@ -383,5 +388,16 @@ mod tests {
         );
         assert_eq!(frame.gust_leaf(0).opacity, 0.0);
         assert!(!swoosh.is_moving(0.6));
+    }
+
+    #[test]
+    fn everything_has_arrived_when_the_stage_is_open() {
+        let mut swoosh = Swoosh::default();
+        swoosh.set_open(0.0, true, 0.8, false);
+        let frame = swoosh.frame(10.0);
+        for index in 0..8 {
+            assert!(frame.item(index).opacity > 0.999, "item {index}");
+            assert!(frame.item(index).offset.abs() < 0.01, "item {index}");
+        }
     }
 }

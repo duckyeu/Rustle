@@ -1,0 +1,11 @@
+[package]
+name = "rustle-avatars"
+description = "Ready-made pictures for the listener's account, drawn in code at any size"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
