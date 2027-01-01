@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use crate::reader::{Answer, encoded, explain, unreadable};
 use crate::stats::{JSON, send};
-use crate::{Group, Member, Together};
+use crate::{Group, Member, Together, covers};
 
 const V2: &str = "/social-connect/v2/sessions";
 const V3: &str = "/social-connect/v3/sessions";
@@ -314,10 +314,7 @@ fn read_member(entry: &Value, owner: &str, me: &str) -> Option<Member> {
     let named = text(person, "uri").and_then(|uri| uri.strip_prefix("spotify:user:"));
     let id = text(person, "id").or(named).or_else(|| text(person, "username"))?;
     let name = text(person, "display_name").or_else(|| text(person, "name")).or_else(|| text(person, "username"));
-    let image = |(name, width): (&str, u32)| {
-        let url = text(person, name)?.replacen("spotify:image:", "https://i.scdn.co/image/", 1);
-        Some(Image { url: url.into(), width })
-    };
+    let image = |(name, width): (&str, u32)| Some(Image { url: covers::address(text(person, name)?)?.into(), width });
     Some(Member {
         id: id.into(),
         name: name.unwrap_or(id).into(),

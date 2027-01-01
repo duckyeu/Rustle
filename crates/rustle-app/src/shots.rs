@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     Event, Key, Modifiers, PointerButton, Pos2, ViewportCommand, ViewportEvent, ViewportId, pos2, vec2,
 };
+use eframe::egui_wgpu::{WgpuSetup, wgpu};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use rustle_core::tuning::Quality;
@@ -16,13 +17,31 @@ use crate::app::{Action, App, Msg, Order, Place, View};
 use crate::stats::{Listening, Period, spoken};
 use crate::whirl::Show;
 
+mod behind;
+mod booth;
+mod layout;
+mod people;
+mod profile;
+mod words;
+
+/// Like in the program itself. The default would load every driver there is, only to list
+/// the graphics cards, and one of them has crashed doing that for several tests at once.
+fn graphics() -> WgpuSetup {
+    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
+    if let WgpuSetup::CreateNew(setup) = &mut setup {
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+    setup
+}
+
 fn window() -> Harness<'static, Rustle> {
     let folder = std::env::temp_dir().join("rustle-tests-without-files");
-    Harness::builder().with_step_dt(1.0 / 60.0).with_size(vec2(1280.0, 820.0)).wgpu().build_eframe(move |cc| {
+    let window = Harness::builder().with_step_dt(1.0 / 60.0).with_size(vec2(1280.0, 820.0));
+    window.wgpu_setup(graphics()).build_eframe(move |cc| {
         let mut app = App::new(&cc.egui_ctx, folder, true);
         // Tests press buttons at once, while those would still be on their way.
         app.show = Show::Over;
-        Rustle { app, minimized: false, shell: None, instance: "Rustle tests" }
+        Rustle { app, minimized: false, shell: None, instance: "Rustle tests", stays_until: None }
     })
 }
 
@@ -433,17 +452,6 @@ fn lyrics_follow_the_song() {
 }
 
 #[test]
-fn the_account_menu_shows_the_profile() {
-    let mut window = window();
-    window.run_steps(4);
-    window.get_by_label("Account").click();
-    window.run_steps(4);
-    settled(&mut window, "account");
-    window.get_by_label("Demo listener");
-    window.get_by_label("Sign out");
-}
-
-#[test]
 fn settings_change_the_sound() {
     let mut window = window();
     window.run_steps(4);
@@ -478,9 +486,16 @@ fn settings_change_the_sound() {
 }
 
 #[test]
-fn the_dj_talks_and_then_plays_its_set() {
+fn rustles_own_dj_talks_and_then_plays_its_set() {
     let mut window = window();
     window.run_steps(4);
+    window.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    window.run_steps(4);
+    wheel(&mut window, 420.0);
+    settled(&mut window, "settings-dj");
+    window.get_by_label("Rustle's own DJ").click();
+    window.run_steps(20);
+    assert!(window.state().app.settings.own_dj);
     window.get_by_label("DJ").click();
     for i in 0..150 {
         window.step();
@@ -489,12 +504,12 @@ fn the_dj_talks_and_then_plays_its_set() {
         }
     }
     let dj = &window.state().app.dj;
-    assert!(dj.on && dj.set.len() == 5 && !dj.line.is_empty());
+    assert!(dj.on && window.state().app.on_stage().len() == 5 && !dj.line.is_empty());
     assert!(!window.state().app.playing, "no music while the DJ is talking");
     shot(&mut window, "dj");
-    until(&mut window, "the DJ is done and music plays", |app| app.dj.speaking.is_none() && app.playing);
+    until(&mut window, "the DJ is done and music plays", |app| !app.dj.is_talking() && app.playing);
     let app = &window.state().app;
-    assert_eq!(app.queue.current().unwrap().uri, app.dj.set[0].1.uri);
+    assert_eq!(app.queue.current().unwrap().uri, app.on_stage()[0].0.uri);
     window.get_by_label("Close").click();
     window.run_steps(120);
     assert!(!window.state().app.dj.swoosh.is_open() && window.state().app.playing);
@@ -547,7 +562,8 @@ fn drag(window: &mut Harness<'static, Rustle>, from: Pos2, to: Pos2, name: &str)
     }
     settled(window, name);
     press(window, to, false);
-    window.run_steps(4);
+    // The rows glide to their new places, and the next one is picked up there.
+    window.run_steps(40);
 }
 
 #[test]
@@ -807,7 +823,10 @@ fn home_follows_the_day_and_plays_what_was_played() {
     }
     window.set_size(vec2(1720.0, 1000.0));
     settled(&mut window, "home-wide");
-    let track = window.state().app.recent.songs[1].clone();
+    // One that was not skipped. Which one that is depends on the day.
+    let app = &window.state().app;
+    let heard = |track: &&rustle_core::Track| app.history.times(track) > 0;
+    let track = app.recent.songs.iter().take(3).find(heard).expect("one of the last three").clone();
     let row = window.get_by_label(&format!("Played: {}, {}", track.name, track.artist_line())).rect();
     click_with(&mut window, pos2(row.left() + 20.0, row.center().y), PointerButton::Primary);
     assert_eq!(window.state().app.queue.current().map(|track| track.uri), Some(track.uri));
@@ -979,6 +998,63 @@ fn the_window_opens_and_closes_in_a_whirl() {
 }
 
 #[test]
+fn what_is_on_its_way_arrives_although_the_window_is_closed() {
+    let mut window = window();
+    window.run_steps(4);
+    window.state_mut().app.reduced = true;
+    let playlist = window.state().app.playlists[1].uri;
+    let images = |window: &Harness<'static, Rustle>| {
+        let mut playlists = window.state().app.playlists.iter();
+        playlists.find(|entry| entry.uri == playlist).unwrap().images.clone()
+    };
+    let before = images(&window);
+    let told = |window: &Harness<'static, Rustle>, command: ViewportCommand| {
+        window.output().viewport_output[&ViewportId::ROOT].commands.contains(&command)
+    };
+    // Whether the program stays then.
+    let close = |window: &mut Harness<'static, Rustle>| {
+        window.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        window.step();
+        window.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.clear();
+        told(window, ViewportCommand::CancelClose)
+    };
+    let send = |window: &mut Harness<'static, Rustle>| {
+        window.state().app.post().send(Msg::Picked(playlist, Some("picture.png".into())));
+        window.step();
+        assert!(window.state().app.is_sending());
+    };
+    window.key_press(Key::Space);
+    window.run_steps(2);
+    send(&mut window);
+    assert!(close(&mut window) && told(&window, ViewportCommand::Visible(false)));
+    assert!(!window.state().app.playing, "nobody expects music from a closed window");
+    assert!(!close(&mut window), "whoever asks again means it");
+
+    // It may be started again in the meantime.
+    window.state().app.post().send(Msg::System(SystemEvent::Launched(Vec::new())));
+    window.step();
+    assert!(told(&window, ViewportCommand::Visible(true)) && !told(&window, ViewportCommand::Close));
+    until(&mut window, "the picture is there", |app| !app.is_sending());
+    let after = images(&window);
+    assert!(after != before && !told(&window, ViewportCommand::Close), "it is open again");
+    assert!(!close(&mut window), "nothing is on its way any more");
+
+    window.state_mut().stays_until = None;
+    send(&mut window);
+    assert!(close(&mut window));
+    window.step();
+    assert!(told(&window, ViewportCommand::CancelClose) && !told(&window, ViewportCommand::Close));
+    until(&mut window, "the picture is there", |app| !app.is_sending());
+    window.step();
+    assert!(told(&window, ViewportCommand::Close) && !told(&window, ViewportCommand::CancelClose));
+
+    send(&mut window);
+    window.state_mut().stays_until = Some(Instant::now());
+    window.step();
+    assert!(told(&window, ViewportCommand::Close), "but it does not stay forever");
+}
+
+#[test]
 fn a_window_that_nobody_sees_or_wants_to_wait_for_closes_at_once() {
     let mut window = window();
     window.run_steps(4);
@@ -1130,6 +1206,7 @@ fn measures_what_a_picture_costs() {
         ("home", View::Home),
         ("discover", View::Discover),
         ("statistics", View::Stats),
+        ("profile", View::Profile),
         ("settings", View::Settings),
         ("lyrics", View::Lyrics),
     ];

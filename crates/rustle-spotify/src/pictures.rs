@@ -8,11 +8,17 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, Rgb, RgbImage, RgbaImage};
 
 use crate::Cover;
 
-/// Spotify shows no picture larger than this.
-pub const SIDE: u32 = 640;
+/// Spotify shows no cover larger than this.
+const SIDE: u32 = 640;
+/// The listener's picture. Spotify's advice is more than 750, because less may look blurry.
+pub const PORTRAIT_SIDE: u32 = 1000;
+/// In bytes. Spotify's documents allow 256 KB for a playlist. For a person it could be far
+/// more, but the listener is waiting.
+const LARGEST_COVER: usize = 250_000;
+const LARGEST_PORTRAIT: usize = 1_000_000;
 const LARGEST_FILE: usize = 40 << 20;
 const LONGEST_SIDE: u32 = 12_000;
-/// What is kept of a picture that is still being cut: enough to come twice as close.
+/// What is kept of a picture that is still being cut. Spotify shows some 300 pixels of it.
 const SHORT: f32 = 1280.0;
 const LONG: f32 = 4096.0;
 
@@ -56,15 +62,20 @@ pub fn read_picture(file: &Path) -> Option<Cover> {
 }
 
 impl Cover {
-    /// A square part of the picture as Spotify wants it. The place of its upper left corner
-    /// and its side are in pixels.
+    /// A square part of the picture for the listener's profile. The place of its upper left
+    /// corner and its side are in pixels.
     pub fn square(&self, left: f32, top: f32, side: f32) -> Option<Self> {
         let whole = RgbaImage::from_raw(self.width, self.height, self.rgba.to_vec())?;
         let side = (side.round() as u32).clamp(1, self.width.min(self.height).max(1));
         let place = |at: f32, long: u32| (at.max(0.0).round() as u32).min(long.saturating_sub(side));
         let part =
             image::imageops::crop_imm(&whole, place(left, self.width), place(top, self.height), side, side).to_image();
-        Some(cover(image::imageops::resize(&part, SIDE, SIDE, FilterType::Lanczos3)))
+        Some(cover(image::imageops::resize(&part, PORTRAIT_SIDE, PORTRAIT_SIDE, FilterType::Lanczos3)))
+    }
+
+    /// The listener's picture as a file for Spotify.
+    pub(crate) fn file(&self) -> Option<Vec<u8>> {
+        file(&RgbaImage::from_raw(self.width, self.height, self.rgba.to_vec())?, LARGEST_PORTRAIT)
     }
 
     /// Turns the picture to the right by a quarter.
@@ -74,15 +85,13 @@ impl Cover {
     }
 }
 
-/// The middle of a picture as a file for Spotify.
+/// The middle of a picture as a file for a playlist.
 pub fn middle(picture: &DynamicImage) -> Option<Vec<u8>> {
-    file(&picture.resize_to_fill(SIDE, SIDE, FilterType::Lanczos3).to_rgba8())
+    file(&picture.resize_to_fill(SIDE, SIDE, FilterType::Lanczos3).to_rgba8(), LARGEST_COVER)
 }
 
-/// A file for Spotify, which takes nothing but JPEG and refuses large ones.
-pub fn file(picture: &RgbaImage) -> Option<Vec<u8>> {
-    // More than Spotify's own limit is refused there, so a detailed picture gets less quality.
-    const MOST: usize = 250_000;
+/// A JPEG, which Spotify always takes. A detailed picture gets less quality, to stay small.
+fn file(picture: &RgbaImage, largest: usize) -> Option<Vec<u8>> {
     // JPEG knows no transparency. Black fits the dark window.
     let solid = RgbImage::from_fn(picture.width(), picture.height(), |x, y| {
         let [r, g, b, a] = picture.get_pixel(x, y).0;
@@ -91,7 +100,7 @@ pub fn file(picture: &RgbaImage) -> Option<Vec<u8>> {
     [90, 80, 65, 45, 25].into_iter().find_map(|quality| {
         let mut file = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality).encode_image(&solid).ok()?;
-        (file.len() <= MOST).then_some(file)
+        (file.len() <= largest).then_some(file)
     })
 }
 
@@ -139,10 +148,10 @@ mod tests {
         // Every column has its own shade of red, every row of green.
         let whole = cover(RgbaImage::from_fn(200, 100, |x, y| Rgba([x as u8, y as u8, 0, 255])));
         let part = whole.square(150.0, 20.0, 40.0).unwrap();
-        assert_eq!((part.width, part.height), (SIDE, SIDE));
-        let point = |x: usize, y: usize| &part.rgba[4 * (y * SIDE as usize + x)..][..2];
+        assert_eq!((part.width, part.height), (PORTRAIT_SIDE, PORTRAIT_SIDE));
+        let point = |x: usize, y: usize| &part.rgba[4 * (y * PORTRAIT_SIDE as usize + x)..][..2];
         let near = |a: &[u8], b: [u8; 2]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
-        assert!(near(point(4, 4), [150, 20]) && near(point(635, 635), [189, 59]));
+        assert!(near(point(6, 6), [150, 20]) && near(point(993, 993), [189, 59]));
         // Never outside of the picture, whatever is asked for.
         let corner = whole.square(190.0, -30.0, 900.0).unwrap();
         assert!(near(&corner.rgba[..2], [100, 0]));
@@ -157,12 +166,13 @@ mod tests {
     fn a_file_is_never_too_large() {
         // Nothing is harder to save than noise.
         let mut seed = 7_u32;
-        let noise = RgbaImage::from_fn(SIDE, SIDE, |_, _| {
+        let noise = RgbaImage::from_fn(PORTRAIT_SIDE, PORTRAIT_SIDE, |_, _| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let [a, b, c, _] = (seed >> 3).to_le_bytes();
             Rgba([a, b, c, 255])
         });
-        assert!(file(&noise).unwrap().len() <= 250_000);
-        assert!(file(&RgbaImage::from_pixel(SIDE, SIDE, Rgba([9, 9, 9, 255]))).is_some());
+        assert!(cover(noise.clone()).file().unwrap().len() <= LARGEST_PORTRAIT);
+        assert!(middle(&noise.into()).unwrap().len() <= LARGEST_COVER);
+        assert!(file(&RgbaImage::from_pixel(9, 9, Rgba([9, 9, 9, 255])), LARGEST_COVER).is_some());
     }
 }

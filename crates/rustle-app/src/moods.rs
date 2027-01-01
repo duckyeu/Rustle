@@ -4,14 +4,14 @@
 use std::f32::consts::{PI, TAU};
 
 use eframe::egui::{
-    self, Align2, Color32, Id, Painter, Pos2, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, Painter, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 use rustle_spotify::Source;
 
 use crate::anim::{self, arrive};
 use crate::app::{Action, App, View};
 use crate::theme::{self as t, bold, line};
-use crate::ui::{Actions, layer};
+use crate::ui::{Actions, focus, layer};
 
 const TALL: f32 = 86.0;
 const GAP: f32 = 12.0;
@@ -89,31 +89,20 @@ fn draw(app: &App, ui: &mut Ui, tile: Rect, &(name, words, colors, scene): &Mood
         anim::glow(ui.painter(), below, tile.width() * 0.62, light.gamma_multiply(0.35 * lit));
     }
     anim::across(ui.painter(), tile, RADIUS, [dark, light]);
-    let time = if app.reduced { 2.0 } else { own_time(ui, response.id, lit) };
+    if lit > 0.01 {
+        ui.ctx().request_repaint();
+    }
+    // Time passes faster under the pointer.
+    let speed = 0.18 + 1.57 * f64::from(lit);
+    let time = if app.reduced { 2.0 } else { anim::clock(ui, response.id, speed) as f32 };
     let clip = tile.intersect(ui.clip_rect());
     play(&ui.painter().with_clip_rect(clip), tile, scene, [dark, light], time);
     let at = tile.left_top() + vec2(16.0, 24.0);
     line(ui.painter(), at, Align2::LEFT_CENTER, name, bold(16.5), t::TEXT, tile.width() - 30.0);
-    if response.has_focus() {
-        ui.painter().rect_stroke(tile, RADIUS, Stroke::new(2.0, t::TEXT), StrokeKind::Inside);
-    }
+    focus(ui, &response, tile, RADIUS);
     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         out.push(Action::Open(View::Page(Source::Search(words.into()))));
     }
-}
-
-/// Seconds in the scene, which pass faster under the pointer. Added up step by step, so that
-/// nothing jumps when the speed changes.
-fn own_time(ui: &Ui, id: Id, lit: f32) -> f32 {
-    let step = ui.input(|input| input.stable_dt).min(0.1) * (0.35 + 1.4 * lit);
-    if lit > 0.01 {
-        ui.ctx().request_repaint();
-    }
-    ui.data_mut(|data| {
-        let time = data.get_temp_mut_or_insert_with(id.with("time"), || 2.0_f32);
-        *time += step;
-        *time
-    })
 }
 
 /// Always the same number from 0 to 1 for the same input.

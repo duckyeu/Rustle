@@ -71,10 +71,11 @@ impl App {
     }
 
     pub(super) fn keep_counting(&mut self) {
-        if *self.view() != View::Stats {
-            return;
-        }
-        let span = self.stats.span;
+        let span = match self.view() {
+            View::Stats => self.stats.span,
+            View::Profile => Span::Weeks,
+            _ => return,
+        };
         if self.stats.asked.insert(span) {
             if self.is_demo {
                 self.take_favourites(span, Ok(demo::favourites(span)));
@@ -82,7 +83,7 @@ impl App {
                 self.ask(|library| library.favourites(span));
             }
         }
-        if !std::mem::replace(&mut self.stats.is_fresh, true) {
+        if *self.view() == View::Stats && !std::mem::replace(&mut self.stats.is_fresh, true) {
             self.calculate();
         }
     }

@@ -95,6 +95,11 @@ fn blocks(restriction: &wire::Restriction, country: &str) -> bool {
 
 /// The name in the address of a folder.
 fn folder_name(text: &str) -> String {
+    decoded(&text.replace('+', " "))
+}
+
+/// Turns `%20` back into a space, and so on.
+pub fn decoded(text: &str) -> String {
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [first, after @ ..] = rest {
@@ -103,10 +108,6 @@ fn folder_name(text: &str) -> String {
             (b'%', Some(byte)) => {
                 bytes.push(byte);
                 &after[2..]
-            }
-            (b'+', _) => {
-                bytes.push(b' ');
-                after
             }
             _ => {
                 bytes.push(*first);

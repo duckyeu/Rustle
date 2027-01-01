@@ -15,6 +15,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rustle-avatars = { path = "../rustle-avatars" }
 rustle-core = { path = "../rustle-core" }
 rustle-engine = { path = "../rustle-engine" }
 rustle-mark = { path = "../rustle-mark" }

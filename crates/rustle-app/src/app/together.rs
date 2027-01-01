@@ -109,13 +109,9 @@ impl App {
 
     /// Sees who is there when it is time for that.
     pub(super) fn look_around(&mut self) {
-        let Some(at) = self.party.look_at else { return };
-        match at.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
-            Some(left) => self.post.ctx.request_repaint_after(left + Duration::from_millis(20)),
-            None => {
-                self.party.look_at = None;
-                self.gather(Together::Look);
-            }
+        if self.is_due(self.party.look_at) {
+            self.party.look_at = None;
+            self.gather(Together::Look);
         }
     }
 

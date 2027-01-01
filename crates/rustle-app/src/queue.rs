@@ -46,6 +46,25 @@ impl Queue {
         self.current.clone()
     }
 
+    /// More songs of the list that plays, which was not here as a whole yet. They follow at
+    /// its end, or get mixed into what is still to come.
+    pub fn extend(&mut self, more: Vec<Track>) {
+        let from = self.list.len();
+        self.list.extend(more);
+        let next = (self.at + 1).min(self.order.len());
+        for i in from..self.list.len() {
+            if !self.list[i].playable {
+                continue;
+            }
+            let last = self.order.len();
+            self.order.push(i);
+            if self.shuffle {
+                let place = next + self.random(last - next + 1);
+                self.order.swap(place, last);
+            }
+        }
+    }
+
     /// Something that started without this queue, for example from a phone.
     pub fn replace(&mut self, track: Track) {
         (self.list, self.order, self.at) = (vec![track.clone()], vec![0], 0);
@@ -60,13 +79,19 @@ impl Queue {
         self.added.remove(index);
     }
 
+    /// A number below another one (xorshift).
+    fn random(&mut self, below: usize) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed % below as u64) as usize
+    }
+
     /// Fisher-Yates. `first` keeps its song at the front.
     fn mix(&mut self, first: Option<usize>) {
         for i in (1..self.order.len()).rev() {
-            self.seed ^= self.seed << 13;
-            self.seed ^= self.seed >> 7;
-            self.seed ^= self.seed << 17;
-            self.order.swap(i, (self.seed % (i as u64 + 1)) as usize);
+            let place = self.random(i + 1);
+            self.order.swap(i, place);
         }
         if let Some(place) = first.and_then(|first| self.order.iter().position(|&i| i == first)) {
             self.order.swap(0, place);
@@ -219,6 +244,34 @@ mod tests {
         assert_eq!((queue.added().len(), queue.upcoming().len()), (1, 1), "songs added by hand still wait");
         assert!(queue.jump(9).is_none());
         assert_eq!(queue.current().unwrap().uri, songs[3].uri);
+    }
+
+    #[test]
+    fn songs_that_arrive_later_join_the_list() {
+        let mut songs = list(40);
+        songs[12].playable = false;
+        let mut queue = Queue::default();
+        queue.play(songs[..10].to_vec(), Some(8), 1);
+        queue.extend(songs[10..20].to_vec());
+        let expected: Vec<&str> = [9, 10, 11].into_iter().chain(13..20).map(|i| &*songs[i].name).collect();
+        assert_eq!(rest(&mut queue), expected);
+
+        // Shuffled, they are mixed into what is still to come.
+        let mut early = 0;
+        for seed in 1..=60 {
+            queue = Queue { shuffle: true, ..Queue::default() };
+            queue.play(songs[..10].to_vec(), Some(3), seed);
+            let now = queue.advance(true).unwrap();
+            queue.extend(songs[20..30].to_vec());
+            assert_eq!(queue.current(), Some(&now));
+            let rest = rest(&mut queue);
+            let all: std::collections::HashSet<&String> = rest.iter().collect();
+            assert_eq!((rest.len(), all.len()), (18, 18), "every song comes once");
+            let is_new = |name: &&String| songs[20..30].iter().any(|song| *song.name == ***name);
+            early += rest[..9].iter().filter(is_new).count();
+        }
+        // 5 of the 10 would be in the first half on average.
+        assert!((240..360).contains(&early), "{early} of 600");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod autostart;
 pub mod backdrop;
+pub mod ear;
 mod event;
 pub mod host;
 pub mod hotkey;
@@ -33,6 +34,16 @@ pub fn today(now: i64) -> (i64, usize) {
     let gone =
         i64::from(clock.wHour) * 3600 + i64::from(clock.wMinute) * 60 + i64::from(clock.wSecond);
     (now - gone, usize::from(clock.wDayOfWeek) % 7)
+}
+
+/// The language of the region that Windows is set to, such as `de-DE`. Empty if there is none.
+pub fn language() -> String {
+    // Windows has no longer names than this.
+    let mut name = [0_u16; 85];
+    // SAFETY: Windows gets a buffer together with its length, and only writes into it.
+    let length = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
+    let length = usize::try_from(length).unwrap_or(0).saturating_sub(1);
+    String::from_utf16_lossy(name.get(..length).unwrap_or_default())
 }
 
 /// The hour on the clock in the taskbar, from 0 to 23.

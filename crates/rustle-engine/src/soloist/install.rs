@@ -11,7 +11,7 @@ use super::signature;
 
 /// The address in Spotify's documentation.
 const ADDRESS: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
-const PROGRAM: &str = "soloist.exe";
+pub const PROGRAM: &str = "soloist.exe";
 const PUBLISHER: &str = "Spotify AB";
 const LIFETIME: u64 = 90 * 24 * 60 * 60;
 

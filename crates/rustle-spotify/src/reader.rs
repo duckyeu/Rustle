@@ -2,9 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use http::{Method, StatusCode};
 use librespot_core::cache::Cache;
+use librespot_core::http_client::HttpClientError;
 use librespot_core::{Error, Session, SessionConfig, SpotifyId};
 use librespot_protocol::autoplay_context_request::AutoplayContextRequest;
 use librespot_protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
@@ -12,7 +15,8 @@ use librespot_protocol::extension_kind::ExtensionKind;
 use librespot_protocol::metadata as wire;
 use librespot_protocol::playlist4_external::SelectedListContent;
 use protobuf::{EnumOrUnknown, Message};
-use rustle_core::{AlbumRef, Kind, Uri};
+use rustle_core::{AlbumRef, Artist, Image, Kind, Uri};
+use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
@@ -20,8 +24,8 @@ use tokio::time::timeout;
 use crate::signin::{self, Vault};
 use crate::together::Table;
 use crate::{
-    Account, Ask, Change, Favourites, Head, News, NewsSink, Profile, Source, Span, Together, convert, covers, edits,
-    lyrics, stats,
+    Account, Ask, Change, Favourites, Head, Listed, News, NewsSink, Profile, Side, Someone, Source, Span, Together,
+    Who, convert, covers, dj, edits, lyrics, stats,
 };
 
 /// For answers that a page can do without.
@@ -32,6 +36,11 @@ const BATCH: usize = 50;
 const MOST_ALBUMS: usize = 60;
 const MOST_FOUND: usize = 100;
 const MOST_RELATED: usize = 12;
+/// Playlists and artists that come with a profile. More playlists are asked for by
+/// themselves, so many at once and so many in all.
+const MOST_LISTED: u32 = 50;
+const LISTED_AT_ONCE: usize = 200;
+const ALL_LISTED: usize = 1000;
 const MOST_RELEASES: usize = 24;
 /// Guards against a list whose pages lead in a circle.
 const MOST_PAGES: usize = 400;
@@ -41,9 +50,35 @@ const NOT_CONNECTED: &str = "Rustle is not connected to your library.";
 
 pub type Answer<T> = Result<T, Arc<str>>;
 
+/// The way for answers about one listener. It ends when they sign out, so that nothing of
+/// theirs reaches whoever signs in next.
+struct Gate {
+    is_open: Arc<AtomicBool>,
+    sink: NewsSink,
+}
+
+impl Gate {
+    fn new(sink: &NewsSink) -> Self {
+        let is_open = Arc::new(AtomicBool::new(true));
+        let (open, sink) = (is_open.clone(), sink.clone());
+        let pass = move |news| {
+            if open.load(Ordering::Acquire) {
+                sink(news);
+            }
+        };
+        Self { is_open, sink: Arc::new(pass) }
+    }
+
+    fn close(&self) {
+        self.is_open.store(false, Ordering::Release);
+    }
+}
+
 struct Reader {
     vault: Vault,
+    /// For news about the account itself, and about changes.
     sink: NewsSink,
+    gate: Gate,
     session: Option<Session>,
     /// Tells the covers about the session.
     shared: watch::Sender<Option<Session>>,
@@ -100,7 +135,8 @@ pub async fn run(
     tokio::spawn(make_changes(waiting, folder.clone(), sink.clone()));
     let (together, waiting) = unbounded_channel();
     tokio::spawn(keep_together(waiting, sink.clone()));
-    let mut reader = Reader { changes, together, vault: Vault::new(&folder), sink, session: None, shared };
+    let (vault, gate) = (Vault::new(&folder), Gate::new(&sink));
+    let mut reader = Reader { changes, together, vault, sink, gate, session: None, shared };
     while let Some(ask) = inbox.recv().await {
         reader.answer(ask).await;
     }
@@ -125,7 +161,7 @@ impl Reader {
             Ask::SignOut => {
                 self.vault.forget();
                 self.leave();
-                self.tell(Account::SignedOut);
+                self.part();
             }
             Ask::Reconnect => {
                 self.leave();
@@ -133,11 +169,12 @@ impl Reader {
             }
             Ask::Playlists => {
                 if let Some(session) = self.session().await {
-                    let sink = self.sink.clone();
+                    let sink = self.gate.sink.clone();
                     let (sink_too, session_too) = (sink.clone(), session.clone());
                     tokio::spawn(async move { sink_too(News::Saved(saved(&session_too, &sink_too).await)) });
                     let (sink_too, session_too) = (sink.clone(), session.clone());
                     tokio::spawn(async move { sink_too(News::Profile(profile(&session_too).await)) });
+                    self.tell_followed(&session);
                     tokio::spawn(async move {
                         match playlists(&session).await {
                             Ok(list) => sink(News::Playlists(list)),
@@ -147,14 +184,47 @@ impl Reader {
                 }
             }
             Ask::Profile => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session().await else {
                     return sink(News::Profile(Err(NOT_CONNECTED.into())));
                 };
+                self.tell_followed(&session);
                 tokio::spawn(async move { sink(News::Profile(profile(&session).await)) });
             }
+            Ask::Person(account) => {
+                let sink = self.gate.sink.clone();
+                let Some(session) = self.session().await else {
+                    return sink(News::Person(account, Err(NOT_CONNECTED.into())));
+                };
+                tokio::spawn(async move {
+                    let profile = person(&session, &account).await;
+                    sink(News::Person(account, profile));
+                });
+            }
+            Ask::Circle(account, side) => {
+                let sink = self.gate.sink.clone();
+                let Some(session) = self.session().await else {
+                    return sink(News::Circle(account, side, Err(NOT_CONNECTED.into())));
+                };
+                if account.is_none() && side == Side::Following {
+                    self.tell_followed(&session);
+                }
+                tokio::spawn(async move {
+                    let list = circle(&session, account.as_deref(), side).await;
+                    sink(News::Circle(account, side, list));
+                });
+            }
+            Ask::Private(playlist) => {
+                let sink = self.gate.sink.clone();
+                let Some(session) = self.session().await else {
+                    return sink(News::Private(playlist, Err(NOT_CONNECTED.into())));
+                };
+                tokio::spawn(async move {
+                    sink(News::Private(playlist, edits::is_private(&session, playlist).await));
+                });
+            }
             Ask::Open(source) => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session().await else {
                     return sink(News::Failed(source, NOT_CONNECTED.into()));
                 };
@@ -166,7 +236,7 @@ impl Reader {
                 });
             }
             Ask::Discover(artists) => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 if let Some(session) = self.session().await {
                     // Without an answer these shelves stay away; everything else works.
                     tokio::spawn(async move {
@@ -175,7 +245,7 @@ impl Reader {
                 }
             }
             Ask::Tune(device, tuning) => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session.clone() else { return sink(News::Tuned(false)) };
                 tokio::spawn(async move {
                     let stored = timeout(STATS_PATIENCE, stats::store(&session, &device, &tuning)).await;
@@ -196,28 +266,67 @@ impl Reader {
                 None => (self.sink)(News::Together(ask, Err(NOT_CONNECTED.into()))),
             },
             Ask::Favourites(span) => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session().await else {
                     return sink(News::Favourites(span, Err(NOT_CONNECTED.into())));
                 };
                 tokio::spawn(async move { sink(News::Favourites(span, favourites(&session, span).await)) });
             }
             Ask::Songs(songs) => {
-                let sink = self.sink.clone();
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session().await else { return sink(News::Named(songs, Vec::new())) };
                 tokio::spawn(async move {
                     let known = tracks(&session, &songs).await.unwrap_or_default();
                     sink(News::Named(songs, known));
                 });
             }
-            Ask::Lyrics(song) => {
-                let sink = self.sink.clone();
+            Ask::Dj(after, heard) => {
+                let sink = self.gate.sink.clone();
                 let Some(session) = self.session().await else {
-                    return sink(News::Lyrics(song, Err("Rustle is not connected to Spotify.".into())));
+                    return sink(News::Picks(Err(NOT_CONNECTED.into())));
                 };
-                tokio::spawn(async move { sink(News::Lyrics(song, lyrics::read(&session, song).await)) });
+                tokio::spawn(async move { sink(News::Picks(dj::set(&session, after.as_deref(), &heard).await)) });
+            }
+            Ask::Voice(talk) => {
+                let sink = self.gate.sink.clone();
+                let Some(session) = self.session().await else {
+                    return sink(News::Voice(talk, Err(NOT_CONNECTED.into())));
+                };
+                tokio::spawn(async move {
+                    let recording = dj::recording(&session, &talk).await;
+                    sink(News::Voice(talk, recording));
+                });
+            }
+            Ask::Lyrics { song, language, cover } => {
+                let sink = self.gate.sink.clone();
+                let Some(session) = self.session().await else {
+                    return sink(News::Lyrics(song, language, Err("Rustle is not connected to Spotify.".into())));
+                };
+                tokio::spawn(async move {
+                    let early = |words| sink(News::Lyrics(song, None, Ok(Some(words))));
+                    let words = lyrics::read(&session, song, language.as_deref(), cover.as_deref(), early).await;
+                    sink(News::Lyrics(song, language, words));
+                });
             }
         }
+    }
+
+    /// The followed artists, from the place where Spotify keeps them. The list on the profile
+    /// knows most of it, too, only a little later.
+    fn tell_followed(&self, session: &Session) {
+        let (sink, session) = (self.gate.sink.clone(), session.clone());
+        tokio::spawn(async move {
+            if let Ok(artists) = edits::collected(&session, edits::ARTISTS).await {
+                sink(News::Followed(artists.into_iter().map(|(artist, _)| artist).collect()));
+            }
+        });
+    }
+
+    /// Nothing of the last listener reaches the next one.
+    fn part(&mut self) {
+        self.gate.close();
+        self.gate = Gate::new(&self.sink);
+        self.tell(Account::SignedOut);
     }
 
     async fn sign_in(&mut self) {
@@ -227,6 +336,8 @@ impl Reader {
             return self.tell(Account::Failed("The sign-in in the browser was not finished.".into()));
         };
         self.leave();
+        // After a refused sign-in there may still be a library, and this may be somebody else.
+        self.part();
         self.connect(credentials).await;
     }
 
@@ -250,10 +361,14 @@ impl Reader {
         let nowhere: Option<&Path> = None;
         let cache = Cache::new(nowhere, nowhere, nowhere, None).ok().map(Cache::with_memory_credentials);
         let session = Session::new(SessionConfig::default(), cache.clone());
-        match timeout(PATIENCE, session.connect(credentials, true)).await {
+        match timeout(PATIENCE, session.connect(credentials.clone(), true)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) if is_refused(&error) => return self.tell(Account::Failed(explain(&error))),
-            Ok(Err(_)) | Err(_) => return self.tell(Account::Offline("Spotify could not be reached.".into())),
+            Ok(Err(_)) | Err(_) => {
+                // The next try needs them, and those from the browser are not saved yet.
+                self.vault.save(&credentials);
+                return self.tell(Account::Offline("Spotify could not be reached.".into()));
+            }
         }
         if let Some(credentials) = cache.and_then(|cache| cache.credentials()) {
             self.vault.save(&credentials);
@@ -270,16 +385,38 @@ fn is_refused(error: &Error) -> bool {
     matches!(error.kind, ErrorKind::Unauthenticated | ErrorKind::PermissionDenied | ErrorKind::ResourceExhausted)
 }
 
-pub fn explain(error: &Error) -> Arc<str> {
+const PUZZLED: &str = "Spotify gave an answer that Rustle does not understand.";
+
+pub fn plain(error: &Error) -> &'static str {
     use librespot_core::error::ErrorKind;
     match error.kind {
         ErrorKind::Unauthenticated | ErrorKind::PermissionDenied => "Spotify wants you to sign in again.",
         ErrorKind::ResourceExhausted => "Spotify wants fewer requests right now. Try again in a few minutes.",
         ErrorKind::NotFound => "Spotify no longer has this.",
         ErrorKind::Unavailable | ErrorKind::DeadlineExceeded => "Spotify could not be reached.",
-        _ => "Spotify gave an answer that Rustle does not understand.",
+        _ => PUZZLED,
     }
-    .into()
+}
+
+pub fn explain(error: &Error) -> Arc<str> {
+    match plain(error) {
+        // These words alone help nobody to find out what is wrong.
+        PUZZLED => numbered(PUZZLED, error, ""),
+        words => words.into(),
+    }
+}
+
+/// With what Spotify answered, if it did.
+pub fn status(error: &Error) -> Option<StatusCode> {
+    let HttpClientError::StatusCode(status) = error.error.downcast_ref()?;
+    Some(*status)
+}
+
+/// Adds the number of Spotify's answer, and in which step it came.
+pub fn numbered(words: &str, error: &Error, step: &str) -> Arc<str> {
+    let Some(status) = status(error) else { return words.into() };
+    let number = format!("{} {step}", status.as_u16());
+    format!("{} ({}).", words.trim_end_matches('.'), number.trim_end()).into()
 }
 
 pub async fn within<T>(work: impl Future<Output = Result<T, Error>>) -> Answer<T> {
@@ -290,30 +427,68 @@ pub async fn within<T>(work: impl Future<Output = Result<T, Error>>) -> Answer<T
 }
 
 pub fn unreadable<E>(_: E) -> Arc<str> {
-    "Spotify gave an answer that Rustle does not understand.".into()
+    PUZZLED.into()
 }
 
+/// The listener's own profile.
 async fn profile(session: &Session) -> Answer<Profile> {
-    let name = encoded(&session.username());
-    let spotify = session.spclient();
-    let (about, following) = tokio::join!(
-        within(spotify.get_user_profile(&name, Some(MOST_LISTED), Some(MOST_LISTED))),
-        within(spotify.get_user_following(&name)),
-    );
-    let mut profile = read_profile(&about?).ok_or_else(|| unreadable(()))?;
-    profile.link = format!("https://open.spotify.com/user/{name}");
-    // Without this answer only one shelf stays away.
-    profile.artists = following.ok().and_then(|bytes| read_following(&bytes)).unwrap_or_default();
+    let account = session.username();
+    let (profile, follows) = tokio::join!(person(session, &account), circle(session, None, Side::Following));
+    // Without the second answer only one shelf stays away.
+    Ok(Profile { follows: follows.ok(), ..profile? })
+}
+
+async fn person(session: &Session, account: &str) -> Answer<Profile> {
+    let name = encoded(account);
+    let answer = session.spclient().get_user_profile(&name, Some(MOST_LISTED), Some(MOST_LISTED));
+    let mut profile = read_profile(&within(answer).await?, account).ok_or_else(|| unreadable(()))?;
+    let total = profile.total.map_or(0, |total| total as usize);
+    if total > MOST_LISTED as usize {
+        // Without this answer, the first ones have to do.
+        let all = timeout(STATS_PATIENCE, all_listed(session, &name, total)).await;
+        if let Some(all) = all.ok().flatten().filter(|all| all.len() > profile.playlists.len()) {
+            profile.playlists = all;
+        }
+    }
     Ok(profile)
 }
 
-fn images_at(url: &Value) -> Arc<[Image]> {
-    let url = url.as_str().filter(|url| !url.is_empty());
-    url.map(|url| Image { url: url.into(), width: 0 }).into_iter().collect()
+/// Every public playlist of somebody who has many.
+async fn all_listed(session: &Session, name: &str, total: usize) -> Option<Vec<Listed>> {
+    let mut all = Vec::new();
+    for offset in (0..total.min(ALL_LISTED)).step_by(LISTED_AT_ONCE) {
+        let path = format!("/user-profile-view/v3/profile/{name}/playlists?offset={offset}&limit={LISTED_AT_ONCE}");
+        let answer = session.spclient().request_as_json(&Method::GET, &path, None, None).await.ok()?;
+        let answer: Value = serde_json::from_slice(&answer).ok()?;
+        all.extend(playlists_in(&answer));
+    }
+    Some(all)
+}
+
+/// The playlists of a profile, which look the same in both kinds of answers.
+fn playlists_in(answer: &Value) -> impl Iterator<Item = Listed> {
+    let entries = answer["public_playlists"].as_array().into_iter().flatten();
+    entries.filter_map(|entry| on_profile(entry, Kind::Playlist))
+}
+
+/// One of the lists on a profile. Spotify always sends the whole of it.
+async fn circle(session: &Session, account: Option<&str>, side: Side) -> Answer<Vec<Someone>> {
+    let name = encoded(account.unwrap_or(&session.username()));
+    let spotify = session.spclient();
+    let answer = match side {
+        Side::Followers => within(spotify.get_user_followers(&name)).await?,
+        Side::Following => within(spotify.get_user_following(&name)).await?,
+    };
+    read_circle(&answer).ok_or_else(|| unreadable(()))
+}
+
+fn images_at(address: &Value) -> Arc<[Image]> {
+    let address = address.as_str().and_then(covers::address);
+    address.map(|url| Image { url: url.into(), width: 0 }).into_iter().collect()
 }
 
 /// What Spotify says about a playlist or a person on a profile, if it is of this kind.
-fn listed(entry: &Value, kind: Kind) -> Option<Listed> {
+fn on_profile(entry: &Value, kind: Kind) -> Option<Listed> {
     Some(Listed {
         uri: entry["uri"].as_str()?.parse().ok().filter(|uri: &Uri| uri.kind() == kind)?,
         name: entry["name"].as_str().filter(|name| !name.is_empty())?.into(),
@@ -323,33 +498,54 @@ fn listed(entry: &Value, kind: Kind) -> Option<Listed> {
 }
 
 fn artists_in(entries: &Value) -> Vec<Artist> {
-    let entries = entries.as_array().into_iter().flatten().filter_map(|entry| listed(entry, Kind::Artist));
+    let entries = entries.as_array().into_iter().flatten().filter_map(|entry| on_profile(entry, Kind::Artist));
     entries.map(|Listed { uri, name, images, .. }| Artist { uri, name, images }).collect()
 }
 
-fn read_profile(bytes: &[u8]) -> Option<Profile> {
+/// Somebody in a list of people and artists.
+fn someone(entry: &Value) -> Option<Someone> {
+    if let Some(Listed { uri, name, images, followers }) = on_profile(entry, Kind::Artist) {
+        return Some(Someone { who: Who::Artist(uri), name, images, followers });
+    }
+    let account = entry["uri"].as_str()?.strip_prefix("spotify:user:").filter(|account| !account.is_empty())?;
+    let account = convert::decoded(account);
+    let name = entry["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(&account);
+    Some(Someone {
+        name: name.into(),
+        images: images_at(&entry["image_url"]),
+        followers: entry["followers_count"].as_u64().unwrap_or(0),
+        who: Who::Person(account.as_str().into()),
+    })
+}
+
+fn read_circle(bytes: &[u8]) -> Option<Vec<Someone>> {
     let answer: Value = serde_json::from_slice(bytes).ok()?;
-    let playlists = answer["public_playlists"].as_array().into_iter().flatten();
-    let playlists: Vec<Listed> = playlists.filter_map(|entry| listed(entry, Kind::Playlist)).collect();
-    let is_set = |name: &str| answer[name].as_bool() == Some(true);
+    // Spotify leaves out a list with nobody in it.
+    let entries = answer.as_object()?.get("profiles").and_then(Value::as_array);
+    Some(entries.into_iter().flatten().filter_map(someone).collect())
+}
+
+fn read_profile(bytes: &[u8], account: &str) -> Option<Profile> {
+    let answer: Value = serde_json::from_slice(bytes).ok()?;
+    let name = answer["name"].as_str().filter(|name| !name.is_empty());
+    // Whoever has no name goes by the one of the account. An answer about nobody is none.
+    let name = name.or_else(|| answer["uri"].is_string().then_some(account))?;
+    let playlists: Vec<Listed> = playlists_in(&answer).collect();
     Some(Profile {
-        name: answer["name"].as_str()?.into(),
+        account: account.into(),
+        name: name.into(),
         images: images_at(&answer["image_url"]),
-        link: String::new(),
+        link: Who::Person(account.into()).web_url(),
         // Spotify leaves out what is zero.
         followers: Some(answer["followers_count"].as_u64().unwrap_or(0)),
         following: Some(answer["following_count"].as_u64().unwrap_or(0)),
         total: Some(answer["total_public_playlists_count"].as_u64().unwrap_or(0).max(playlists.len() as u64)),
         playlists,
         recent: artists_in(&answer["recently_played_artists"]),
-        artists: Vec::new(),
-        is_fixed: is_set("edit_profile_disabled") || is_set("edit_image_disabled"),
+        follows: None,
+        is_followed: answer["is_following"].as_bool() == Some(true),
+        is_fixed: answer["edit_image_disabled"].as_bool() == Some(true),
     })
-}
-
-fn read_following(bytes: &[u8]) -> Option<Vec<Artist>> {
-    let answer: Value = serde_json::from_slice(bytes).ok()?;
-    Some(artists_in(&answer["profiles"]))
 }
 
 async fn playlists(session: &Session) -> Answer<Vec<rustle_core::Playlist>> {
@@ -370,8 +566,8 @@ async fn playlists(session: &Session) -> Answer<Vec<rustle_core::Playlist>> {
 
 /// The saved albums. When songs were liked is in the same answer.
 async fn saved(session: &Session, sink: &NewsSink) -> Answer<Vec<Arc<AlbumRef>>> {
-    let (uris, songs): (Vec<_>, Vec<_>) =
-        edits::collected(session).await?.into_iter().partition(|(uri, _)| uri.kind() == Kind::Album);
+    let liked = edits::collected(session, edits::LIKED).await?;
+    let (uris, songs): (Vec<_>, Vec<_>) = liked.into_iter().partition(|(uri, _)| uri.kind() == Kind::Album);
     sink(News::Added(songs.into_iter().filter(|(uri, _)| uri.kind() == Kind::Track).collect()));
     let uris: Vec<Uri> = uris.into_iter().map(|(uri, _)| uri).collect();
     let mut all = Vec::with_capacity(uris.len());
@@ -567,7 +763,7 @@ async fn radio(session: &Session, source: &Source, song_: Uri, sink: &NewsSink) 
 }
 
 fn radio_list(bytes: &[u8]) -> Option<Uri> {
-    let answer: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let answer: Value = serde_json::from_slice(bytes).ok()?;
     let mut items = answer["mediaItems"].as_array()?.iter().filter_map(|item| item["uri"].as_str()?.parse().ok());
     items.find(|uri: &Uri| uri.kind() == Kind::Playlist)
 }
@@ -626,7 +822,7 @@ async fn songs_in_turn(session: &Session, source: &Source, songs: &[Uri], sink: 
     Ok(())
 }
 
-async fn tracks(session: &Session, uris: &[Uri]) -> Answer<Vec<rustle_core::Track>> {
+pub async fn tracks(session: &Session, uris: &[Uri]) -> Answer<Vec<rustle_core::Track>> {
     if uris.is_empty() {
         return Ok(Vec::new());
     }
@@ -695,7 +891,7 @@ async fn listed(session: &Session, address: &str, most: usize) -> Answer<Vec<Uri
 
 /// The songs on a page, and the address of the page after it.
 fn page(bytes: &[u8]) -> Option<(Vec<Uri>, Option<String>)> {
-    let page: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let page: Value = serde_json::from_slice(bytes).ok()?;
     let songs = page["tracks"].as_array().into_iter().flatten().filter_map(|track| song(track["uri"].as_str()?));
     let next = page["next_page_url"].as_str().or_else(|| page["nextPageUrl"].as_str());
     Some((songs.collect(), next.filter(|next| !next.is_empty()).map(str::to_owned)))
@@ -758,6 +954,7 @@ fn same_address(uri: &Uri) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Starts what brings the covers, without any connection.
     fn without_connection(work: impl AsyncFnOnce(PathBuf, UnboundedSender<Arc<str>>, UnboundedReceiver<News>)) {
@@ -797,19 +994,98 @@ mod tests {
     }
 
     #[test]
+    fn answers_about_somebody_who_left_go_nowhere() {
+        let (tell, mut answers) = unbounded_channel();
+        let sink: NewsSink = Arc::new(move |news| drop(tell.send(news)));
+        let gate = Gate::new(&sink);
+        // Whoever is still waiting for Spotify has a way of their own.
+        let late = gate.sink.clone();
+        late(News::Complete(Source::Liked));
+        assert!(matches!(answers.try_recv(), Ok(News::Complete(Source::Liked))));
+        gate.close();
+        let next = Gate::new(&sink);
+        late(News::Complete(Source::Liked));
+        (gate.sink)(News::Playlists(Vec::new()));
+        assert!(answers.try_recv().is_err());
+        (next.sink)(News::Playlists(Vec::new()));
+        assert!(matches!(answers.try_recv(), Ok(News::Playlists(_))));
+    }
+
+    #[test]
     fn writes_search_words_as_an_address() {
         assert_eq!(search_address(" paper  lanterns "), "spotify:search:paper++lanterns");
         assert_eq!(encoded("some.one/é"), "some.one%2F%C3%A9");
         assert_eq!(search_address("a/b?c:é"), "spotify:search:a%2Fb%3Fc%3A%C3%A9");
     }
 
+    /// The page with more of them looks like the profile, only without the rest.
+    #[test]
+    fn reads_more_playlists_of_a_profile() {
+        let entry = |i: usize| {
+            json!({
+                "uri": format!("spotify:playlist:{i:022}"), "name": format!("List {i}"), "followers_count": i,
+                "image_url": "https://i.scdn.co/image/ab", "owner_name": "Someone", "owner_uri": "spotify:user:someone",
+            })
+        };
+        let answer = json!({ "public_playlists": (0..200).map(entry).collect::<Vec<_>>() });
+        let lists: Vec<Listed> = playlists_in(&answer).collect();
+        assert_eq!((lists.len(), &*lists[199].name, lists[199].images.len()), (200, "List 199", 1));
+        for strange in [json!({}), json!([]), json!({ "public_playlists": null }), json!({ "public_playlists": [7] })] {
+            assert_eq!(playlists_in(&strange).count(), 0, "{strange}");
+        }
+    }
+
     #[test]
     fn reads_a_profile_with_and_without_a_picture() {
-        let full = br#"{"name":"Someone","image_url":"https://i.scdn.co/image/ab","followers_count":3}"#;
-        let profile = read_profile(full).unwrap();
-        assert_eq!((&*profile.name, profile.images.len(), profile.followers), ("Someone", 1, Some(3)));
-        assert!(read_profile(br#"{"name":"Someone"}"#).unwrap().images.is_empty());
-        assert!(read_profile(b"{}").is_none());
+        let id = "2".repeat(22);
+        let entry = |kind: &str, name: &str| json!({ "uri": format!("spotify:{kind}:{id}"), "name": name });
+        let full = json!({
+            "uri": "spotify:user:someone", "name": "Someone", "image_url": "https://i.scdn.co/image/ab",
+            "followers_count": 3, "following_count": 7, "total_public_playlists_count": 12,
+            "public_playlists": [entry("playlist", "Roads"), entry("playlist", ""), entry("album", "No playlist")],
+            "recently_played_artists": [entry("artist", "Somebody"), { "uri": "spotify:artist:broken" }],
+        });
+        let read = |text: &str| read_profile(text.as_bytes(), "account");
+        let profile = read(&full.to_string()).unwrap();
+        assert_eq!((&*profile.name, profile.images.len(), profile.is_fixed), ("Someone", 1, false));
+        assert_eq!((profile.followers, profile.following, profile.total), (Some(3), Some(7), Some(12)));
+        assert_eq!((&*profile.account, &*profile.link), ("account", "https://open.spotify.com/user/account"));
+        assert!(!profile.is_followed && profile.follows.is_none());
+        let names: Vec<&str> = profile.playlists.iter().map(|playlist| &*playlist.name).collect();
+        assert_eq!((names, profile.recent.len(), &*profile.recent[0].name), (vec!["Roads"], 1, "Somebody"));
+
+        let bare = read(r#"{"name":"Someone","image_url":"","edit_image_disabled":true}"#).unwrap();
+        assert!(bare.images.is_empty() && bare.is_fixed);
+        assert_eq!((bare.followers, bare.total), (Some(0), Some(0)));
+        let other = r#"{"name":"Someone","image_url":"https://example.com/me.jpg","edit_profile_disabled":true}"#;
+        let other = read(other).unwrap();
+        assert!(other.images.is_empty() && !other.is_fixed, "the name is fixed, but not the picture");
+        assert_eq!(&*read(r#"{"uri":"spotify:user:account"}"#).unwrap().name, "account");
+        assert!(["{}", "nonsense", r#"{"error":{"status":404}}"#].into_iter().all(|text| read(text).is_none()));
+        assert!(read(r#"{"name":"Someone","is_following":true}"#).unwrap().is_followed);
+    }
+
+    #[test]
+    fn reads_people_and_artists_in_one_list() {
+        let artist = format!("spotify:artist:{}", "2".repeat(22));
+        let answer = json!({ "profiles": [
+            { "uri": artist, "name": "Somebody", "image_url": "https://i.scdn.co/image/ab", "followers_count": 1204,
+              "is_following": true },
+            { "uri": "spotify:user:some%20one%2F1", "name": "Some One", "image_url": "https://example.com/me.jpg" },
+            { "uri": "spotify:user:nameless" },
+            { "uri": "spotify:artist:broken", "name": "Broken" },
+            { "uri": "spotify:user:", "name": "Nobody" },
+            { "uri": artist },
+            {},
+        ] });
+        let list = read_circle(answer.to_string().as_bytes()).unwrap();
+        let names: Vec<_> = list.iter().map(|one| (&*one.name, one.images.len(), one.followers)).collect();
+        assert_eq!(names, [("Somebody", 1, 1204), ("Some One", 0, 0), ("nameless", 0, 0)]);
+        assert_eq!(list[0].who, Who::Artist(artist.parse().unwrap()));
+        assert_eq!(list[1].who, Who::Person("some one/1".into()));
+        assert_eq!(list[1].who.web_url(), "https://open.spotify.com/user/some%20one%2F1");
+        assert_eq!(read_circle(b"{}"), Some(Vec::new()), "nobody is there");
+        assert!(read_circle(b"nonsense").is_none() && read_circle(b"[]").is_none());
     }
 
     #[test]

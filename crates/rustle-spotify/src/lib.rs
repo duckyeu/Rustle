@@ -5,6 +5,7 @@
 
 mod convert;
 mod covers;
+mod dj;
 mod edits;
 mod lyrics;
 mod pictures;
@@ -13,14 +14,18 @@ mod signin;
 mod stats;
 mod together;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use pictures::{SIDE as PICTURE_SIDE, read_picture};
+pub use dj::{DjSet, Pick, Talk};
+pub use pictures::{PORTRAIT_SIDE, read_picture};
 use rustle_core::tuning::Tuning;
 use rustle_core::{AlbumRef, Artist, Image, Playlist, Track, Uri};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::reader::encoded;
 
 /// Something that has a page of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -60,10 +65,57 @@ pub struct Head {
     pub total: usize,
 }
 
-/// Whose library this is, and what everybody can see about that person.
+/// Somebody who can be followed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Who {
+    Artist(Uri),
+    /// Known by the name of the account, which is rarely the one that people see.
+    Person(Arc<str>),
+}
+
+impl Who {
+    /// The public web page, for "Copy link".
+    pub fn web_url(&self) -> String {
+        match self {
+            Self::Artist(uri) => uri.web_url(),
+            Self::Person(account) => format!("https://open.spotify.com/user/{}", encoded(account)),
+        }
+    }
+}
+
+/// An entry in a list of followers, or of those who are followed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Someone {
+    pub who: Who,
+    pub name: Arc<str>,
+    pub images: Arc<[Image]>,
+    pub followers: u64,
+}
+
+/// The two lists of people on a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Side {
+    Followers,
+    Following,
+}
+
+/// Who can see a playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    /// The listener, and those whom they have invited.
+    Private,
+    /// Everybody who has the link.
+    Public,
+    /// Everybody, because it is on the listener's profile, too.
+    Profile,
+}
+
+/// A person on Spotify, and what everybody can see about them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    /// The name of the account.
+    pub account: Arc<str>,
     pub name: String,
     pub images: Arc<[Image]>,
     /// Leads to the profile on the web.
@@ -73,10 +125,13 @@ pub struct Profile {
     /// How many playlists are on it, and the first of them.
     pub total: Option<u64>,
     pub playlists: Vec<Listed>,
-    /// Heard lately, unless the listener keeps that private.
+    /// Heard lately, unless they keep that private.
     pub recent: Vec<Artist>,
-    /// The artists among those the listener follows.
-    pub artists: Vec<Artist>,
+    /// Everybody whom the listener follows, on their own profile only. `None` if Spotify did
+    /// not say it.
+    pub follows: Option<Vec<Someone>>,
+    /// Whether the listener follows this person.
+    pub is_followed: bool,
     /// Spotify does not let every account change its picture.
     pub is_fixed: bool,
 }
@@ -104,9 +159,13 @@ pub struct Reach {
 pub enum Change {
     /// Adds a song to the liked ones or an album to the saved ones, or takes it out.
     Like(Uri, bool),
+    /// Follows somebody, or no longer does.
+    Follow(Who, bool),
     Create {
         name: String,
         songs: Vec<Uri>,
+        /// Nobody else can see it, from the first moment on.
+        private: bool,
     },
     /// Adds songs at the end. Those that are there already only if `twice` is set.
     Add {
@@ -140,6 +199,11 @@ pub enum Change {
     Keep {
         playlist: Uri,
         keep: bool,
+    },
+    /// Decides who can see one of the listener's own playlists.
+    Show {
+        playlist: Uri,
+        to: Audience,
     },
     /// Gives the listener a new picture, or none. It stays on this PC under the address
     /// that comes with it, because Spotify takes a while to hand out its own.
@@ -210,11 +274,13 @@ pub struct Favourites {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Done,
-    /// The address of the new picture.
+    /// Spotify has the new picture: Rustle has looked. This is its address.
     Pictured(Arc<str>),
     Created(Uri),
     /// Nothing was added, because all of it is in the playlist already.
     Already,
+    /// It was sent, but no clear answer came back. It may have worked all the same.
+    Unclear,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,20 +291,86 @@ pub struct LyricLine {
     pub text: Arc<str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     /// Whether it is known when each line is sung.
     pub synced: bool,
     /// Who provides them.
     pub by: Arc<str>,
+    /// A short code for the language of the song, such as `en`. Empty if Spotify does not
+    /// name it.
+    pub language: Arc<str>,
+    /// Only there if they were asked for.
+    pub translations: Vec<Translation>,
+    /// Why there may be more translations than these.
+    pub trouble: Option<Arc<str>>,
+}
+
+/// Lyrics in another language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    pub language: Arc<str>,
+    /// One text for each line of the lyrics. Empty if it would only repeat the line.
+    pub lines: Vec<Arc<str>>,
+}
+
+impl Lyrics {
+    /// The one for this very country if there is one, or else for another.
+    pub fn translation(&self, language: &str) -> Option<&Translation> {
+        let find = |fits: fn(&str, &str) -> bool| self.translations.iter().find(|one| fits(&one.language, language));
+        find(str::eq_ignore_ascii_case).or_else(|| find(is_same_language))
+    }
+
+    /// Takes over the translations of a later answer about the same words.
+    pub fn add(&mut self, more: Self) {
+        if more.lines != self.lines {
+            return;
+        }
+        self.trouble = more.trouble;
+        for translation in more.translations {
+            if !self.translations.iter().any(|known| known.language == translation.language) {
+                self.translations.push(translation);
+            }
+        }
+    }
+
+    /// Whether the song is in this language already.
+    pub fn is_in(&self, language: &str) -> bool {
+        let repeats = |translation: &Translation| translation.lines.iter().all(|line| line.is_empty());
+        is_same_language(&self.language, language) || self.translation(language).is_some_and(repeats)
+    }
+}
+
+/// Whether two codes mean the same language. What comes after a hyphen is a country or a
+/// way of writing, such as in `pt-BR`.
+pub fn is_same_language(one: &str, other: &str) -> bool {
+    let first = |code: &str| {
+        let code = code.split(['-', '_']).next().unwrap_or_default().to_lowercase();
+        // Some languages have more than one code.
+        match &*code {
+            "nb" | "nn" => "no".to_owned(),
+            "tl" => "fil".to_owned(),
+            "in" => "id".to_owned(),
+            _ => code,
+        }
+    };
+    !one.is_empty() && first(one) == first(other)
 }
 
 #[derive(Debug, Clone)]
 pub enum News {
     Account(Account),
     Profile(Result<Profile, Arc<str>>),
+    /// The profile of somebody else, by the name of the account.
+    Person(Arc<str>, Result<Profile, Arc<str>>),
+    /// The artists whom the listener follows.
+    Followed(Vec<Uri>),
+    /// A list from the profile of somebody. `None` stands for the listener.
+    Circle(Option<Arc<str>>, Side, Result<Vec<Someone>, Arc<str>>),
     Playlists(Vec<Playlist>),
+    /// Whether nobody else can see one of the listener's playlists.
+    Private(Uri, Result<bool, Arc<str>>),
     Head(Source, Head),
     /// More songs for a page, in order, after those that came before.
     Songs(Source, Vec<Track>),
@@ -261,12 +393,17 @@ pub enum News {
     Favourites(Span, Result<Favourites, Arc<str>>),
     /// The songs that were asked about, and those of them that Spotify knows.
     Named(Vec<Uri>, Vec<Track>),
+    /// What Spotify's DJ wants to play, or why he does not come.
+    Picks(Result<DjSet, Arc<str>>),
+    /// An MP3 file of what he says.
+    Voice(Talk, Result<Arc<[u8]>, Arc<str>>),
     /// The group after a request. Adding a song is answered without it.
     Together(Together, Result<Option<Group>, Arc<str>>),
     /// What became of a change, or why it did not work.
     Changed(Change, Result<Outcome, Arc<str>>),
-    /// `None` if there are no lyrics for the song.
-    Lyrics(Uri, Result<Option<Lyrics>, Arc<str>>),
+    /// With the language that was asked for along with them. `Ok(None)` if there are no lyrics
+    /// for the song.
+    Lyrics(Uri, Option<Arc<str>>, Result<Option<Lyrics>, Arc<str>>),
     /// Everything there is has arrived.
     Complete(Source),
     Failed(Source, Arc<str>),
@@ -293,13 +430,18 @@ pub(crate) enum Ask {
     Reconnect,
     Playlists,
     Profile,
+    Person(Arc<str>),
+    Circle(Option<Arc<str>>, Side),
+    Private(Uri),
     Open(Source),
     Discover(Vec<Uri>),
     Tune(String, Tuning),
     Change(Change),
-    Lyrics(Uri),
+    Lyrics { song: Uri, language: Option<Arc<str>>, cover: Option<Arc<str>> },
     Favourites(Span),
     Songs(Vec<Uri>),
+    Dj(Option<Arc<str>>, HashSet<Uri>),
+    Voice(Talk),
     Together(Together, String),
 }
 
@@ -358,6 +500,22 @@ impl Library {
         self.ask(Ask::Profile);
     }
 
+    /// Reads the profile of somebody else. Answered with [`News::Person`].
+    pub fn person(&self, account: Arc<str>) {
+        self.ask(Ask::Person(account));
+    }
+
+    /// Reads one of the lists on a profile, always the whole of it. `None` stands for the
+    /// listener. Answered with [`News::Circle`].
+    pub fn circle(&self, account: Option<Arc<str>>, side: Side) {
+        self.ask(Ask::Circle(account, side));
+    }
+
+    /// Asks who can see one of the listener's playlists. Answered with [`News::Private`].
+    pub fn private(&self, playlist: Uri) {
+        self.ask(Ask::Private(playlist));
+    }
+
     pub fn open(&self, source: Source) {
         self.ask(Ask::Open(source));
     }
@@ -378,8 +536,10 @@ impl Library {
         self.ask(Ask::Change(change));
     }
 
-    pub fn lyrics(&self, song: Uri) {
-        self.ask(Ask::Lyrics(song));
+    /// With a `language`, translations are asked for as well: the one into this language, and
+    /// any others there are. Spotify's own apps name the cover of the song when they do that.
+    pub fn lyrics(&self, song: Uri, language: Option<Arc<str>>, cover: Option<Arc<str>>) {
+        self.ask(Ask::Lyrics { song, language, cover });
     }
 
     pub fn cover(&self, url: Arc<str>) {
@@ -395,9 +555,67 @@ impl Library {
         self.ask(Ask::Songs(songs));
     }
 
+    /// Asks Spotify's DJ for songs. `after` comes with every set and leads to the next one.
+    /// Without it he starts with songs that are not among those in `heard`. Answered with
+    /// [`News::Picks`].
+    pub fn dj(&self, after: Option<Arc<str>>, heard: HashSet<Uri>) {
+        self.ask(Ask::Dj(after, heard));
+    }
+
+    /// Lets the DJ say something. Answered with [`News::Voice`] within a few seconds.
+    pub fn voice(&self, talk: Talk) {
+        self.ask(Ask::Voice(talk));
+    }
+
     /// Requests are answered one after the other, with [`News::Together`]. `device` is the
     /// player on this computer.
     pub fn together(&self, ask: Together, device: String) {
         self.ask(Ask::Together(ask, device));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn languages_are_the_same_in_every_country() {
+        for (one, other) in [("en", "en"), ("en", "en-US"), ("pt-BR", "pt"), ("zh_Hans", "ZH-hant"), ("nb", "no")] {
+            assert!(is_same_language(one, other), "{one} {other}");
+        }
+        for (one, other) in [("en", "de"), ("fi", "fil"), ("", ""), ("", "en")] {
+            assert!(!is_same_language(one, other), "{one} {other}");
+        }
+    }
+
+    #[test]
+    fn a_translation_that_only_repeats_the_song_is_none() {
+        let translation = |language: &str, lines: &[&str]| Translation {
+            language: language.into(),
+            lines: lines.iter().map(|line| (*line).into()).collect(),
+        };
+        let translations = vec![translation("en-GB", &["", ""]), translation("de", &["", "Ein Boot aus Papier"])];
+        let mut lyrics = Lyrics { translations, ..Lyrics::default() };
+        assert!(lyrics.is_in("en") && !lyrics.is_in("de") && !lyrics.is_in("fr"));
+        assert!(lyrics.translation("de-AT").is_some() && lyrics.translation("fr").is_none());
+        lyrics.language = "fr".into();
+        assert!(lyrics.is_in("fr-CA"));
+
+        let more = vec![translation("de", &["", "?"]), translation("de-CH", &["", "Es Boot us Papier"])];
+        lyrics.add(Lyrics { translations: more.clone(), trouble: Some("Late.".into()), ..Lyrics::default() });
+        let found = |language: &str| lyrics.translation(language).map(|one| (&*one.language, &*one.lines[1]));
+        assert_eq!(found("de-CH"), Some(("de-CH", "Es Boot us Papier")), "the very same country comes first");
+        assert_eq!(found("de"), Some(("de", "Ein Boot aus Papier")), "what is there stays");
+        assert_eq!((lyrics.translations.len(), lyrics.trouble.as_deref()), (3, Some("Late.")));
+        let other = vec![LyricLine { at: 0, text: "Another song".into() }];
+        lyrics.add(Lyrics { lines: other, translations: vec![translation("sv", &[""])], ..Lyrics::default() });
+        assert_eq!(lyrics.translations.len(), 3, "those belong to other lines");
+    }
+
+    #[test]
+    fn people_have_a_page_on_the_web_as_well() {
+        assert_eq!(Who::Person("some.one/\u{e9}".into()).web_url(), "https://open.spotify.com/user/some.one%2F%C3%A9");
+        let artist = Uri::new(rustle_core::Kind::Artist, &"1".repeat(22)).unwrap();
+        assert_eq!(Who::Artist(artist).web_url(), artist.web_url());
     }
 }

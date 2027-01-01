@@ -6,43 +6,57 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, Color32, ColorImage};
 use rustle_core::engine::{Command, Engine, Event, Problem};
 use rustle_core::tuning::Tuning;
 use rustle_core::{AlbumRef, Artist, Image, Kind, Playlist, Track, Uri};
 use rustle_engine::soloist::Stage;
 use rustle_motion::Swoosh;
-use rustle_spotify::{Account, Change, Head, Library, Lyrics, News, Outcome, Profile, Reach, Source, Span, Together};
-use rustle_win::SystemEvent;
+use rustle_spotify::{
+    Account, Change, Head, Library, News, Outcome, Profile, Reach, Side, Someone, Source, Span, Together,
+};
+use rustle_win::notify::{Notifier, Toast};
 use rustle_win::pick::pick_picture;
-use rustle_win::speech::{Speech, speak};
+use rustle_win::{SystemEvent, identity};
 use serde::{Deserialize, Serialize};
 
 use crate::anim::Wash;
+use crate::art::Art;
+use crate::chooser::{Chooser, Photo};
 use crate::dialog::Dialog;
-use crate::dj::{self, History, Slot, Week};
+use crate::dj::{self, History, Week};
+use crate::figures::Sheet;
 use crate::queue::{Queue, Repeat};
 use crate::settings::Settings;
 use crate::stats::Period;
 use crate::whirl::Show;
 use crate::{demo, discover, playback};
 
+mod booth;
+mod face;
+mod people;
 mod shelf;
 mod stats;
 mod together;
+mod words;
 
+pub use booth::Dj;
+pub use face::{Face, Portrait};
+pub use people::{People, Whose};
 use shelf::Shelf;
 pub use stats::{MOST_PLAYED, Stats, top_songs};
 pub use together::{Busy, Party};
+pub use words::{Latin, Meaning, Translating, Words};
 
 /// More textures than fit on screen by far, yet little enough memory.
 const MOST_COVERS: usize = 400;
-/// Playlists the DJ looks through, besides the liked songs.
-const DJ_PLAYLISTS: usize = 6;
 /// Seconds until the first try to connect again. Each later one waits twice as long, up to
 /// a point.
 const TRY_AGAIN: u64 = 5;
 const LAST_DOUBLING: u32 = 4;
+/// Ends the note about it, which goes away once the connection is back.
+const KEEPS_TRYING: &str = "Rustle keeps trying.";
+const NOTHING_TO_PLAY: &str = "There is nothing in it that can be played";
 /// Changes are saved once the listener is done dragging.
 const SAVE_AFTER: Duration = Duration::from_millis(800);
 /// The player restarts for new sound settings, but only after this much silence.
@@ -59,12 +73,19 @@ pub enum Msg {
     /// Getting the player ready did not work, or takes a while.
     Playback(Arc<str>),
     System(SystemEvent),
-    /// The DJ finished talking.
-    Spoken,
+    /// The DJ is done with the line of this number.
+    Spoken(u32),
     /// Lyrics in Latin letters, line by line.
     Latin(Uri, Latin),
     /// The picture chosen for a playlist, if any.
     Picked(Uri, Option<PathBuf>),
+    /// The photo chosen for the listener's own picture, if any, and then what is in it.
+    PickedPhoto(Option<PathBuf>),
+    Photo(Option<Photo>),
+    /// Ready-made pictures: all of them small, or one of them large.
+    Sheet(Option<usize>, Sheet),
+    /// The listener's new picture is painted.
+    Face(Option<rustle_spotify::Cover>),
 }
 
 /// Sends messages to the interface from any thread and wakes it up.
@@ -80,9 +101,13 @@ impl Post {
             self.ctx.request_repaint();
         }
     }
+
+    pub fn context(&self) -> &egui::Context {
+        &self.ctx
+    }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum View {
     Home,
     Discover,
@@ -90,18 +115,13 @@ pub enum View {
     Lyrics,
     Albums,
     Stats,
+    /// The listener's own page.
+    Profile,
+    /// The one of somebody else, by the name of their account.
+    Person(Arc<str>),
+    /// Who follows somebody, and whom they follow.
+    Circle(Whose, Side),
     Page(Source),
-}
-
-/// The lyrics of a song, as far as they are here.
-/// `None` for lines that need no other letters.
-pub type Latin = Arc<[Option<String>]>;
-
-pub enum Words {
-    Asked,
-    Here(Lyrics),
-    Missing,
-    Failed(Arc<str>),
 }
 
 /// One of the songs that come next.
@@ -149,6 +169,8 @@ pub enum Action {
     Dj,
     /// The DJ throws the set away and picks another one.
     OtherSongs,
+    /// Whether Rustle's own DJ plays instead of Spotify's.
+    OwnDj(bool),
     TogglePanel,
     SignIn,
     SignOut,
@@ -156,6 +178,10 @@ pub enum Action {
     Reconnect,
     /// Shows or hides the lyrics in Latin letters.
     Romanize(bool),
+    /// Shows what they mean in a language, or stops that.
+    Translate(Option<Arc<str>>),
+    /// The listener looks at the languages: finds out which ones there are for this song.
+    Languages,
     NeedCover(Arc<str>),
     Sort(Source, Order),
     Tune(Tuning),
@@ -165,6 +191,13 @@ pub enum Action {
     Autostart(bool),
     /// Likes a song, or takes the like back.
     Like(Track),
+    /// Follows somebody, or no longer does.
+    Follow(Someone),
+    /// The listener looks at a playlist of their own: finds out who else can.
+    NeedAudience(Uri),
+    /// Reads the page of somebody once more.
+    RetryPeople,
+    RetryAlbums,
     /// Asks something before the library changes.
     Ask(Dialog),
     Change(Change),
@@ -190,6 +223,15 @@ pub enum Action {
     Period(Period),
     Span(Span),
     RetryFavourites,
+    RetryProfile,
+    /// Opens the window for choosing a picture of oneself.
+    ChooseFace,
+    /// Asks Windows for a photo, opens one, and turns it.
+    PickPhoto,
+    Photo(PathBuf),
+    TurnPhoto,
+    /// Takes what was chosen. `None` goes back to the first letter of the name.
+    Face(Option<Portrait>),
 }
 
 /// A song on its way to another place, and the page and row it comes from.
@@ -231,7 +273,7 @@ pub enum CoverState {
     Loading,
     Missing,
     /// With its average color, which tints the page around it.
-    Ready(TextureHandle, Color32, Instant),
+    Ready(Art, Color32, Instant),
 }
 
 /// Ways to find music, beyond the listener's own lists.
@@ -243,19 +285,6 @@ pub struct Discoveries {
     pub mixes: Vec<(String, String)>,
     pub releases: Vec<Arc<AlbumRef>>,
     pub similar: Vec<Artist>,
-}
-
-pub struct Dj {
-    pub swoosh: Swoosh,
-    /// In charge of the music, whether or not the stage is open.
-    pub on: bool,
-    pub line: String,
-    pub speaking: Option<Speech>,
-    pub set: Vec<(Slot, Track)>,
-    host: dj::Host,
-    greeted: bool,
-    /// Started before the library was there.
-    waiting: bool,
 }
 
 /// How far a change of the sound has come.
@@ -307,10 +336,19 @@ pub struct App {
     pub immersed: bool,
     /// The window for choosing a picture is open.
     picking: bool,
+    /// How many changes Spotify has not answered yet.
+    unanswered: usize,
+    /// How many of them were made by somebody who has signed out since then.
+    orphans: usize,
+    /// The window is closed, and only what is still on its way keeps Rustle here.
+    is_away: bool,
     /// The colors of each cover for backgrounds.
     pub washes: HashMap<Arc<str>, Wash>,
     pub dj: Dj,
     pub panel: bool,
+    /// The panel lies on the page, in a window without room for both side by side.
+    pub peek: bool,
+    pub is_narrow: bool,
     pub search: String,
     pub filter: String,
     pub focus_search: bool,
@@ -328,18 +366,33 @@ pub struct App {
     pub plays: HashMap<Uri, u64>,
     pub settings: Settings,
     pub autostart: bool,
-    /// Name and picture of the account.
+    /// Whose library this is, and what everybody can see about that person.
     pub profile: Option<Profile>,
+    pub face: Face,
+    pub people: People,
+    pub chooser: Option<Chooser>,
     /// What the next start will show at first.
     shelf: Shelf,
+    /// The playlists are here, from Spotify or from last time.
+    is_listed: bool,
     /// How often connecting did not work since the last time it did, and when to try again.
     tries: u32,
+    /// The same, but it only ends when the library has come. Otherwise Rustle would hurry if
+    /// Spotify lets it in every time and then does not answer.
+    waits: u32,
     try_at: Option<Instant>,
     /// When changed settings are written down.
     save_at: Option<Instant>,
     tuning: Tuned,
+    /// Plays as soon as its first songs are here.
     play_when_ready: Option<Source>,
-    history: History,
+    /// The list that plays, while songs of it are still on their way. They join the queue.
+    growing: Option<Source>,
+    /// Playlists that were removed a moment ago, in case that was a mistake.
+    removed: HashMap<Uri, Playlist>,
+    /// The listener has signed out, and nobody has signed in since then.
+    is_gone: bool,
+    pub history: History,
     /// How often the current song was heard before.
     pub times: usize,
     /// What Home needs to know about it, up to date whenever Home is opened.
@@ -347,6 +400,9 @@ pub struct App {
     pub stats: Stats,
     pub recent: Recent,
     pub latin: Option<(Uri, Latin)>,
+    pub translating: Translating,
+    /// The language of the region that Windows is set to.
+    pub region: String,
     /// The hour of the day. Tests set their own.
     pub hour: fn() -> u8,
     post: Post,
@@ -406,18 +462,14 @@ impl App {
             albums: None,
             immersed: false,
             picking: false,
+            unanswered: 0,
+            orphans: 0,
+            is_away: false,
             washes: HashMap::new(),
-            dj: Dj {
-                swoosh: Swoosh::default(),
-                on: false,
-                line: String::new(),
-                speaking: None,
-                set: Vec::new(),
-                host: dj::Host::default(),
-                greeted: false,
-                waiting: false,
-            },
+            dj: Dj::default(),
             panel: true,
+            peek: false,
+            is_narrow: false,
             search: String::new(),
             filter: String::new(),
             focus_search: false,
@@ -429,15 +481,25 @@ impl App {
             song_at: Instant::now(),
             song_from: 1.0,
             plays: HashMap::new(),
+            translating: Translating::new(settings.translate.clone()),
             settings,
+            region: if is_demo { "de-DE".into() } else { rustle_win::language() },
             autostart: program.is_some_and(|exe| rustle_win::autostart::is_enabled(&exe).unwrap_or(false)),
             profile: shelf.profile.clone(),
+            face: Face::new(shelf.swap.clone()),
+            people: People::new(shelf.profile.as_ref(), &shelf.private),
+            chooser: None,
+            is_listed: !shelf.playlists.is_empty(),
             shelf,
             tries: 0,
+            waits: 0,
             try_at: None,
             save_at: None,
             tuning: Tuned::Done,
             play_when_ready: None,
+            growing: None,
+            removed: HashMap::new(),
+            is_gone: false,
             history,
             times: 0,
             week: Week::default(),
@@ -457,19 +519,28 @@ impl App {
         app
     }
 
-    fn connect(&mut self) {
+    fn start_player(&mut self) {
         let events = self.post.clone();
         if self.is_demo {
             self.engine = Some(Box::new(demo::engine(Arc::new(move |event| events.send(Msg::Event(event))))));
+        } else {
+            playback::start(self.folder.join("soloist"), (self.settings.tuning, self.settings.volume), events);
+        }
+    }
+
+    fn connect(&mut self) {
+        self.start_player();
+        if self.is_demo {
             self.account = Account::Online;
             self.news(demo::library());
             self.news(demo::profile());
+            demo::known_private().into_iter().for_each(|news| self.news(news));
             self.news(demo::saved());
             self.news(demo::added());
             self.open(&Source::Liked);
             return;
         }
-        playback::start(self.folder.join("soloist"), (self.settings.tuning, self.settings.volume), events.clone());
+        let events = self.post.clone();
         match Library::start(self.folder.clone(), Arc::new(move |news| events.send(Msg::News(news)))) {
             Ok(library) => self.library = Some(library),
             Err(_) => self.account = Account::Failed("Windows did not let Rustle start its library.".into()),
@@ -482,6 +553,26 @@ impl App {
 
     pub fn view(&self) -> &View {
         &self.trail[self.step]
+    }
+
+    /// The panel with the song and what comes next. The lyrics need its room.
+    pub fn is_panel_open(&self) -> bool {
+        *self.view() != View::Lyrics && if self.is_narrow { self.peek } else { self.panel }
+    }
+
+    /// Whether there is an account, also while Spotify cannot be reached.
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self.account, Account::Online | Account::Connecting | Account::Offline(_))
+    }
+
+    /// Spotify could not be reached, and no try since then has worked.
+    pub fn is_cut_off(&self) -> bool {
+        self.tries > 0
+    }
+
+    /// The library is on its way for the first time.
+    pub fn is_filling(&self) -> bool {
+        self.is_signed_in() && !self.is_listed && !self.is_cut_off()
     }
 
     pub fn can_go(&self, forward: bool) -> bool {
@@ -528,11 +619,6 @@ impl App {
 
     /// Takes in everything that arrived since the last frame.
     pub fn receive(&mut self) -> Vec<SystemEvent> {
-        self.save_and_tune();
-        self.look_around();
-        if self.try_at.take_if(|at| *at <= Instant::now()).is_some() {
-            self.ask(Library::reconnect);
-        }
         let mut system = Vec::new();
         while let Ok(message) = self.inbox.try_recv() {
             match message {
@@ -546,8 +632,12 @@ impl App {
                 Msg::Stage(stage) => self.stage(stage),
                 Msg::Playback(text) => self.notice = Some(text),
                 Msg::System(event) => system.push(event),
-                Msg::Spoken => self.spoken(),
-                Msg::Latin(song, lines) => self.latin = Some((song, lines)),
+                Msg::Spoken(turn) => self.spoken(turn),
+                // Another song may be playing by now.
+                Msg::Latin(song, lines) if self.words.as_ref().is_some_and(|(shown, _)| *shown == song) => {
+                    self.latin = Some((song, lines));
+                }
+                Msg::Latin(..) => {}
                 Msg::Picked(playlist, file) => {
                     self.picking = false;
                     if let Some(file) = file {
@@ -555,61 +645,149 @@ impl App {
                         self.change(Change::Picture { playlist, file });
                     }
                 }
+                Msg::PickedPhoto(file) => {
+                    self.picking = false;
+                    file.into_iter().for_each(|file| self.read_photo(file));
+                }
+                Msg::Photo(photo) => {
+                    if let Some(chooser) = &mut self.chooser {
+                        chooser.take_photo(photo);
+                    }
+                }
+                Msg::Sheet(figure, sheet) => {
+                    if let Some(chooser) = &mut self.chooser {
+                        chooser.take_sheet(figure, sheet);
+                    }
+                }
+                Msg::Face(picture) => self.painted(picture),
             }
         }
         self.want_lyrics();
         self.keep_counting();
+        // After the news, which may have started one of these waits.
+        self.save_and_tune();
+        self.look_around();
+        self.keep_trying();
+        self.keep_profile();
+        self.keep_people();
+        self.keep_talking();
         system
     }
 
-    fn news(&mut self, news: News) {
-        match news {
-            News::Account(account) => {
-                if account != Account::Connecting {
-                    self.try_at = None;
-                }
-                if let Account::Offline(reason) = &account {
-                    let wait = Duration::from_secs(TRY_AGAIN << self.tries.min(LAST_DOUBLING));
-                    (self.tries, self.try_at) = (self.tries + 1, Some(Instant::now() + wait));
-                    self.post.ctx.request_repaint_after(wait);
-                    self.notice = Some(format!("{reason} Trying again ...").into());
-                } else if account != Account::Connecting && std::mem::take(&mut self.tries) > 0 {
-                    self.notice = None;
-                }
-                if account == Account::Online {
-                    self.ask(|library| library.playlists());
-                    self.open(&Source::Liked);
-                    // A group may have begun on the phone.
-                    self.look_in(Duration::ZERO);
-                }
-                if account == Account::SignedOut {
-                    self.disband();
-                    self.playlists.clear();
-                    self.pages.clear();
-                    self.liked.clear();
-                    (self.words, self.dialog, self.albums) = (None, None, None);
-                    (self.profile, self.shelf) = (None, Shelf::default());
-                    if !self.is_demo {
-                        Shelf::forget(&self.folder);
-                    }
-                    (self.discoveries, self.stats) = (Discoveries::default(), Stats::default());
-                    (self.trail, self.step) = (vec![View::Home], 0);
-                }
-                self.account = account;
+    /// Whether it is time for something. If not, the window asks to be woken up when it is. It
+    /// does so in every frame, because one that comes earlier takes the place of the other.
+    fn is_due(&self, at: Option<Instant>) -> bool {
+        let Some(at) = at else { return false };
+        let left = at.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            self.post.ctx.request_repaint_after(left + Duration::from_millis(20));
+        }
+        left.is_zero()
+    }
+
+    /// Tries to reach Spotify again when it is time to.
+    fn keep_trying(&mut self) {
+        if self.is_due(self.try_at) {
+            self.try_at = None;
+            self.ask(Library::reconnect);
+        }
+    }
+
+    fn account(&mut self, account: Account) {
+        if account != Account::Connecting {
+            self.try_at = None;
+        }
+        match &account {
+            Account::Connecting => {}
+            Account::Offline(reason) => {
+                let wait = Duration::from_secs(TRY_AGAIN << self.waits.min(LAST_DOUBLING));
+                (self.tries, self.waits) = (self.tries + 1, self.waits + 1);
+                self.try_at = Some(Instant::now() + wait);
+                self.notice = Some(format!("{reason} {KEEPS_TRYING}").into());
             }
+            _ => {
+                self.notice.take_if(|notice| notice.ends_with(KEEPS_TRYING));
+                if std::mem::take(&mut self.tries) > 0 && account == Account::Online {
+                    self.make_up();
+                }
+            }
+        }
+        if account == Account::Online {
+            if std::mem::take(&mut self.is_gone) {
+                // Whatever was tried without an account has to be read now.
+                self.clear();
+                if let View::Page(source) = self.view().clone() {
+                    self.open(&source);
+                }
+            }
+            self.ask(|library| library.playlists());
+            self.open(&Source::Liked);
+            // A group may have begun on the phone.
+            self.look_in(Duration::ZERO);
+        }
+        // It is said again for every question without an account. Nobody has left since then.
+        if account == Account::SignedOut && !self.is_gone {
+            self.forget();
+        }
+        self.account = account;
+    }
+
+    /// The connection is back: asks again for what could not be had without it.
+    fn make_up(&mut self) {
+        if let View::Page(source) = self.view().clone() {
+            self.open(&source);
+        }
+        self.ask_favourites_again();
+        self.retry_lyrics();
+        self.people.retry();
+        self.covers.retain(|_, state| !matches!(state, CoverState::Missing));
+    }
+
+    /// Nothing of a listener who has signed out stays.
+    fn forget(&mut self) {
+        self.disband();
+        self.dj_off();
+        self.clear();
+        (self.orphans, self.waits) = (self.unanswered, 0);
+        if !self.is_demo {
+            Shelf::forget(&self.folder);
+        }
+        (self.trail, self.step) = (vec![View::Home], 0);
+        self.is_gone = true;
+    }
+
+    /// Empties everything that belongs to an account.
+    fn clear(&mut self) {
+        self.playlists.clear();
+        self.pages.clear();
+        self.liked.clear();
+        self.removed.clear();
+        (self.words, self.dialog, self.albums) = (None, None, None);
+        (self.profile, self.face, self.chooser) = (None, Face::default(), None);
+        (self.growing, self.play_when_ready) = (None, None);
+        self.people = People::default();
+        (self.shelf, self.is_listed) = (Shelf::default(), false);
+        (self.discoveries, self.stats) = (Discoveries::default(), Stats::default());
+    }
+
+    fn news(&mut self, news: News) {
+        // What was asked for before the listener signed out may still arrive afterwards.
+        if self.is_gone && !matches!(news, News::Account(_) | News::Cover(..) | News::Changed(..)) {
+            return;
+        }
+        match news {
+            News::Account(account) => self.account(account),
             News::Playlists(playlists) => {
-                self.playlists = playlists;
+                (self.playlists, self.is_listed, self.waits) = (playlists, true, 0);
                 self.keep_library();
             }
-            News::Head(source, head) => self.pages.entry(source).or_default().head = head,
-            News::Songs(source, songs) => {
-                if source == Source::Liked {
-                    self.liked.extend(songs.iter().map(|song| song.uri));
+            News::Head(source, head) => {
+                if let Source::Item(uri) = source {
+                    self.name_playlist(uri, &head);
                 }
-                let page = self.pages.entry(source).or_default();
-                page.since.get_or_insert_with(Instant::now);
-                page.tracks.extend(songs);
+                self.pages.entry(source).or_default().head = head;
             }
+            News::Songs(source, songs) => self.take_songs(source, songs),
             News::Albums(source, albums) => self.pages.entry(source).or_default().albums.extend(albums),
             News::Artists(source, artists) => self.pages.entry(source).or_default().artists.extend(artists),
             News::Reach(source, reach) => self.pages.entry(source).or_default().reach = Some(reach),
@@ -623,30 +801,20 @@ impl App {
             }
             // The settings file of the player holds the same choices.
             News::Tuned(_) => {}
-            News::Profile(profile) => {
-                self.profile = Some(profile);
-                self.keep_library();
-            }
+            News::Profile(answer) => self.take_profile(answer),
+            News::Person(account, answer) => self.take_person(account, answer),
+            News::Followed(artists) => self.take_followed(artists),
+            News::Circle(whose, side, answer) => self.take_circle(whose, side, answer),
+            News::Private(playlist, answer) => self.take_private(playlist, answer),
+            // What is here is better than nothing.
+            News::Saved(Err(_)) if matches!(self.albums, Some(Ok(_))) => {}
             News::Saved(albums) => self.albums = Some(albums),
             News::Changed(change, outcome) => self.changed(change, outcome),
             News::Named(asked, songs) => self.name(&asked, songs),
             News::Together(ask, group) => self.gathered(ask, group),
             News::Added(songs) => self.take_added(songs),
             News::Favourites(span, answer) => self.take_favourites(span, answer),
-            News::Lyrics(song, answer) => {
-                let words = match answer {
-                    Ok(Some(lyrics)) => {
-                        self.rewrite(song, &lyrics);
-                        Words::Here(lyrics)
-                    }
-                    Ok(None) => Words::Missing,
-                    Err(reason) => Words::Failed(reason),
-                };
-                // Another song may be playing by now.
-                if self.words.as_ref().is_some_and(|(asked, _)| *asked == song) {
-                    (self.words, self.words_at) = (Some((song, words)), Instant::now());
-                }
-            }
+            News::Lyrics(song, language, answer) => self.take_lyrics(song, language, answer),
             News::Releases(albums) => self.discoveries.releases = albums,
             News::Similar(artists) => self.discoveries.similar = artists,
             News::Complete(source) => {
@@ -665,25 +833,30 @@ impl App {
                     self.discover();
                     self.summarize();
                 }
-                if self.play_when_ready.as_ref() == Some(&source) {
-                    self.play_when_ready = None;
-                    self.play_page(&source, None);
+                self.growing.take_if(|growing| *growing == source);
+                if self.play_when_ready.take_if(|wanted| *wanted == source).is_some() {
+                    // Its first songs would be playing already.
+                    self.say(NOTHING_TO_PLAY);
                 }
-                if self.dj.waiting && !self.library_loading() {
-                    self.next_set();
-                }
+                self.look_through_library();
             }
-            News::Failed(source, reason) => self.pages.entry(source).or_default().failed = Some(reason),
+            News::Failed(source, reason) => {
+                self.growing.take_if(|growing| *growing == source);
+                if self.play_when_ready.take_if(|wanted| *wanted == source).is_some() {
+                    self.say(format!("That cannot be played now. {reason}"));
+                }
+                self.pages.entry(source).or_default().failed = Some(reason);
+                self.look_through_library();
+            }
+            News::Picks(answer) => self.picks(answer),
+            News::Voice(talk, recording) => self.voice(&talk, recording),
             News::Cover(url, cover) => {
                 let wash = cover.as_ref().map(washed);
                 let state = cover.map_or(CoverState::Missing, |cover| {
                     let size = [cover.width as usize, cover.height as usize];
                     let picture = ColorImage::from_rgba_unmultiplied(size, &cover.rgba);
-                    CoverState::Ready(
-                        self.post.ctx.load_texture(&*url, picture, TextureOptions::LINEAR),
-                        average(&cover.rgba),
-                        Instant::now(),
-                    )
+                    let art = Art::new(&self.post.ctx, &url, picture);
+                    CoverState::Ready(art, average(&cover.rgba), Instant::now())
                 });
                 if self.covers.len() > MOST_COVERS {
                     // Whatever is on screen asks again, and comes from the disk.
@@ -693,8 +866,34 @@ impl App {
                 if let Some(wash) = wash {
                     self.washes.insert(url.clone(), wash);
                 }
-                self.covers.insert(url, state);
+                let is_ready = matches!(state, CoverState::Ready(..));
+                self.covers.insert(url.clone(), state);
+                self.face_arrived(&url, is_ready);
             }
+        }
+    }
+
+    /// More songs of a page. If it plays already, or should, they are for the queue as well.
+    fn take_songs(&mut self, source: Source, songs: Vec<Track>) {
+        if source == Source::Liked {
+            self.liked.extend(songs.iter().map(|song| song.uri));
+        }
+        if self.growing.as_ref() == Some(&source) {
+            self.queue.extend(songs.clone());
+            self.announce_next();
+        }
+        let page = self.pages.entry(source.clone()).or_default();
+        page.since.get_or_insert_with(Instant::now);
+        page.tracks.extend(songs);
+        if let Some(order) = page.order {
+            sort(&mut page.tracks, order, &self.plays);
+            page.changed = Some(Instant::now());
+        }
+        let can_play = page.tracks.iter().any(|track| track.playable);
+        let is_wanted = can_play && self.play_when_ready.take_if(|wanted| *wanted == source).is_some();
+        // The listener may have joined a group in the meantime.
+        if is_wanted && !self.is_guest() {
+            self.play_page(&source, None);
         }
     }
 
@@ -706,7 +905,7 @@ impl App {
         let artists: Vec<Uri> = discover::top_artists(liked).into_iter().take(16).map(|(uri, _)| uri).collect();
         let picks = discover::picks(liked, &self.history.songs(), 12, seed());
         self.discoveries.mixes = mixes.iter().map(|mix| (mix.title.clone(), mix.about.clone())).collect();
-        let about = "Liked songs you haven't played in Rustle lately".to_owned();
+        let about = "Not played here lately".to_owned();
         let picks = (!picks.is_empty()).then(|| discover::Mix { title: discover::PICKS.into(), about, tracks: picks });
         for mix in mixes.into_iter().chain(picks) {
             let images = mix.tracks[0].album.images.clone();
@@ -723,10 +922,21 @@ impl App {
     }
 
     fn play_page(&mut self, source: &Source, start: Option<usize>) {
-        let Some(tracks) = self.pages.get(source).map(|page| page.tracks.clone()) else { return };
+        let Some(page) = self.pages.get(source) else { return };
+        let (tracks, is_growing) = (page.tracks.clone(), !page.complete && page.failed.is_none());
+        if !tracks.iter().any(|track| track.playable) {
+            // Whatever plays now goes on.
+            if is_growing {
+                self.play_when_ready = Some(source.clone());
+            } else {
+                self.say(NOTHING_TO_PLAY);
+            }
+            return;
+        }
         let start = if self.queue.shuffle { start } else { start.or(Some(0)) };
         self.dj_off();
         self.skipped();
+        self.growing = is_growing.then(|| source.clone());
         if let Source::Item(uri) = source
             && uri.kind() == Kind::Playlist
         {
@@ -742,11 +952,17 @@ impl App {
 
     /// Writes down what the next start shows first, if anything about it is new.
     fn keep_library(&mut self) {
-        let is_same = self.shelf.playlists == self.playlists && self.shelf.profile == self.profile;
-        if self.is_demo || is_same || self.account != Account::Online {
+        // A picture that Spotify may still refuse is not worth remembering.
+        if self.is_demo || self.account != Account::Online || self.face.is_sending() {
             return;
         }
-        self.shelf = Shelf { playlists: self.playlists.clone(), profile: self.profile.clone() };
+        let (shelf, private) = (&self.shelf, self.people.known_private());
+        let is_same = shelf.playlists == self.playlists && shelf.profile == self.profile;
+        if is_same && shelf.swap == self.face.swap && shelf.private == private {
+            return;
+        }
+        let (playlists, profile) = (self.playlists.clone(), self.profile.clone());
+        self.shelf = Shelf { playlists, profile, swap: self.face.swap.clone(), private };
         self.shelf.save(&self.folder);
     }
 
@@ -783,20 +999,6 @@ impl App {
         self.pages.insert(Source::Mix(RECENTLY.into()), page);
     }
 
-    /// Asks Windows for the lyrics in Latin letters, on a thread of its own.
-    fn rewrite(&mut self, song: Uri, lyrics: &Lyrics) {
-        self.latin = None;
-        let lines: Vec<Arc<str>> = lyrics.lines.iter().map(|line| line.text.clone()).collect();
-        let post = self.post.clone();
-        std::thread::spawn(move || {
-            let lines: Vec<&str> = lines.iter().map(|line| &**line).collect();
-            let latin = rustle_win::latin(&lines);
-            if latin.iter().any(Option::is_some) {
-                post.send(Msg::Latin(song, latin.into()));
-            }
-        });
-    }
-
     fn ask(&self, question: impl FnOnce(&Library)) {
         if let Some(library) = &self.library {
             question(library);
@@ -808,7 +1010,13 @@ impl App {
         if self.pages.get(source).is_some_and(|page| page.failed.is_none()) {
             return;
         }
+        if self.is_gone {
+            // Nobody is there who could ask. It is opened as soon as somebody has signed in.
+            return;
+        }
         self.pages.insert(source.clone(), Page::default());
+        // Its songs come once more from the start, and most of them are in the queue already.
+        self.growing.take_if(|growing| growing == source);
         if *source == Source::Liked {
             self.liked.clear();
         }
@@ -823,38 +1031,36 @@ impl App {
 
     /// Reads a page again after a change that did not go as expected.
     fn reopen(&mut self, source: &Source) {
-        if self.pages.remove(source).is_some() {
+        // While it is being read, a second answer would bring every song twice.
+        if self.pages.get(source).is_some_and(|page| page.complete || page.failed.is_some()) {
+            self.pages.remove(source);
             self.open(source);
         }
     }
 
-    /// Gets the lyrics of the current song while they are on screen.
-    fn want_lyrics(&mut self) {
-        if !self.settings.lyrics || *self.view() != View::Lyrics {
-            return;
-        }
-        let Some(song) = self.queue.current().map(|track| track.uri) else { return };
-        if self.words.as_ref().is_some_and(|(asked, _)| *asked == song) {
-            return;
-        }
-        (self.words, self.quote) = (Some((song, Words::Asked)), None);
-        if self.is_demo {
-            self.news(demo::lyrics(song));
-        } else {
-            self.ask(|library| library.lyrics(song));
-        }
-    }
-
     fn change(&mut self, change: Change) {
-        if let Change::Move { playlist, song, after } = &change {
-            self.relocate(*playlist, *song, *after);
+        match &change {
+            Change::Move { playlist, song, after } => self.relocate(*playlist, *song, *after),
+            Change::Show { playlist, .. } => self.show(*playlist),
+            Change::Keep { playlist, keep: true } => self.keep_playlist(*playlist),
+            _ => {}
         }
+        // Without a library, nobody would ever answer.
+        self.unanswered += usize::from(self.is_demo || self.library.is_some());
         if self.is_demo {
             let has = |playlist, song| {
                 self.pages.get(&Source::Item(playlist)).is_some_and(|page| songs(page).any(|uri| uri == song))
             };
+            let is_slow = matches!(change, Change::Portrait(_) | Change::Picture { .. } | Change::Show { .. });
             let news = demo::change(change, has);
-            self.news(news);
+            if !is_slow {
+                return self.news(news);
+            }
+            let post = self.post.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(demo::UPLOAD);
+                post.send(Msg::News(news));
+            });
         } else {
             self.ask(|library| library.change(change));
         }
@@ -862,6 +1068,10 @@ impl App {
 
     /// Shows the change at once. If Spotify refuses it, the list is read again.
     fn like(&mut self, track: Track) {
+        if let Some(reason) = self.pages.get(&Source::Liked).and_then(|page| page.failed.clone()) {
+            self.say(format!("{reason} Reading your liked songs again ..."));
+            return self.open(&Source::Liked);
+        }
         let Some(page) = self.pages.get_mut(&Source::Liked).filter(|page| page.complete) else {
             return self.say("Your liked songs are still loading. Try again in a moment.");
         };
@@ -879,11 +1089,24 @@ impl App {
         self.change(Change::Like(uri, like));
     }
 
+    /// An album that has come up somewhere.
+    pub fn album(&self, uri: Uri) -> Option<Arc<AlbumRef>> {
+        let saved = self.albums.iter().flatten().flatten();
+        let pages =
+            self.pages.values().flat_map(|page| page.albums.iter().chain(page.tracks.iter().map(|it| &it.album)));
+        saved.chain(&self.discoveries.releases).chain(pages).find(|album| album.uri == Some(uri)).cloned()
+    }
+
     pub fn is_saved(&self, album: Uri) -> bool {
         matches!(&self.albums, Some(Ok(albums)) if albums.iter().any(|saved| saved.uri == Some(album)))
     }
 
     fn save_album(&mut self, album: Arc<AlbumRef>) {
+        if let Some(Err(reason)) = &self.albums {
+            let text = format!("{reason} Reading your albums again ...");
+            self.say(text);
+            return self.retry_albums();
+        }
         let (Some(uri), Some(Ok(albums))) = (album.uri, &mut self.albums) else {
             return self.say("Your albums are still loading. Try again in a moment.");
         };
@@ -894,6 +1117,15 @@ impl App {
             albums.insert(0, album);
         }
         self.change(Change::Like(uri, save));
+    }
+
+    fn retry_albums(&mut self) {
+        self.albums = None;
+        if self.is_demo {
+            self.news(demo::saved());
+        } else {
+            self.ask(Library::playlists);
+        }
     }
 
     /// Shows a song at its new place before Spotify has answered.
@@ -916,11 +1148,19 @@ impl App {
 
     fn track(&self, uri: Uri) -> Option<&Track> {
         let pages = self.pages.values().flat_map(|page| &page.tracks);
-        self.queue.current().into_iter().chain(pages).find(|track| track.uri == uri)
+        let queue = self.queue.current().into_iter().chain(self.queue.added()).chain(self.queue.upcoming());
+        let stage = self.on_stage().into_iter().map(|(track, _)| track);
+        queue.chain(pages).chain(stage).find(|track| track.uri == uri)
     }
 
     /// Spotify has answered a change: what is on screen follows.
     fn changed(&mut self, change: Change, outcome: Result<Outcome, Arc<str>>) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+        if self.orphans > 0 || self.is_gone {
+            // It was the last wish of somebody who has signed out by now. Answers come in order.
+            self.orphans = self.orphans.saturating_sub(1);
+            return;
+        }
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(reason) => return self.not_changed(&change, &reason),
@@ -932,16 +1172,24 @@ impl App {
             Change::Move { .. } => {}
             Change::Like(_, true) => self.say("Added to your liked songs"),
             Change::Like(_, false) => self.say("Removed from your liked songs"),
-            Change::Create { name, songs } => {
+            Change::Follow(who, follow) => self.followed(&who, follow),
+            Change::Show { playlist, to } => self.shown(playlist, to, &outcome),
+            Change::Create { name, songs, private } => {
                 let Outcome::Created(uri) = outcome else { return };
                 let tracks: Vec<Track> = songs.iter().filter_map(|song| self.track(*song).cloned()).collect();
                 let images = tracks.first().map(|track| track.album.images.clone()).unwrap_or_default();
-                let head = Head { title: name.clone(), images: images.clone(), total: tracks.len(), ..Head::default() };
+                let head = Head { title: name.clone(), images: images.clone(), total: songs.len(), ..Head::default() };
                 self.enlist(uri, &head, true);
-                let since = Some(Instant::now());
-                let page = Page { head, tracks, since, complete: true, ..Page::default() };
-                self.pages.insert(Source::Item(uri), page);
-                self.say(format!("Created {name}"));
+                // If Rustle does not know all of its songs, the page is read when it is opened.
+                if tracks.len() == songs.len() {
+                    let since = Some(Instant::now());
+                    let page = Page { head, tracks, since, complete: true, ..Page::default() };
+                    self.pages.insert(Source::Item(uri), page);
+                }
+                if private {
+                    self.is_new_and_private(uri);
+                }
+                self.say(if private { format!("Created {name}, just for you") } else { format!("Created {name}") });
                 if songs.is_empty() {
                     self.go(View::Page(Source::Item(uri)));
                 }
@@ -953,11 +1201,15 @@ impl App {
                     return;
                 }
                 let tracks: Vec<Track> = songs.iter().filter_map(|song| self.track(*song).cloned()).collect();
+                let is_known = tracks.len() == songs.len();
                 if let Some(page) = self.pages.get_mut(&Source::Item(playlist)).filter(|page| page.complete) {
                     page.tracks.extend(tracks);
                     page.changed = Some(Instant::now());
                 }
                 self.count(playlist, songs.len() as i64);
+                if !is_known {
+                    self.reopen(&Source::Item(playlist));
+                }
                 self.say(format!("Added to {name}"));
             }
             Change::Remove { playlist, song, copy } => {
@@ -980,7 +1232,10 @@ impl App {
                 }
             }
             Change::Picture { playlist, .. } => {
-                let Outcome::Pictured(url) = outcome else { return };
+                let Outcome::Pictured(url) = outcome else {
+                    self.say("Spotify did not confirm it. The playlist may have its new picture all the same.");
+                    return self.ask(Library::playlists);
+                };
                 let images: Arc<[Image]> = [Image { url, width: 640 }].into();
                 if let Some(entry) = self.playlists.iter_mut().find(|entry| entry.uri == playlist) {
                     entry.images = images.clone();
@@ -988,31 +1243,44 @@ impl App {
                 if let Some(page) = self.pages.get_mut(&Source::Item(playlist)) {
                     page.head.images = images;
                 }
-                self.say("The playlist has a new picture");
+                self.say("The new picture is saved on Spotify");
             }
             Change::Keep { playlist, keep: true } => {
-                if let Some(head) = self.pages.get(&Source::Item(playlist)).map(|page| page.head.clone()) {
-                    self.enlist(playlist, &head, false);
-                }
+                // A list that was read a moment too early may have taken it away again.
+                self.keep_playlist(playlist);
+                self.removed.remove(&playlist);
                 self.say("Added to your library");
             }
             Change::Keep { playlist, keep: false } => {
-                self.playlists.retain(|entry| entry.uri != playlist);
+                if let Some(index) = self.playlists.iter().position(|entry| entry.uri == playlist) {
+                    let entry = self.playlists.remove(index);
+                    self.removed.insert(playlist, entry);
+                }
+                self.unlist(playlist);
                 let view = View::Page(Source::Item(playlist));
                 if *self.view() == view {
                     self.go(View::Home);
                 }
                 self.say("Removed from your library");
             }
+            Change::Portrait(_) if outcome == Outcome::Unclear => self.face_unclear(),
+            Change::Portrait(picture) => self.face_taken(picture.is_some(), outcome != Outcome::Done),
         }
     }
 
     fn not_changed(&mut self, change: &Change, reason: &str) {
         self.say(format!("That did not work. {reason}"));
         match change {
+            Change::Portrait(_) => self.face_refused(reason),
+            Change::Follow(who, follow) => self.not_followed(who, *follow),
+            Change::Show { playlist, .. } => self.not_shown(*playlist),
             Change::Like(uri, _) if uri.kind() == Kind::Track => self.reopen(&Source::Liked),
             Change::Add { playlist, .. } | Change::Remove { playlist, .. } | Change::Move { playlist, .. } => {
                 self.reopen(&Source::Item(*playlist));
+            }
+            Change::Keep { playlist, keep: true } => {
+                self.playlists.retain(|entry| entry.uri != *playlist);
+                self.ask(Library::playlists);
             }
             // Part of it may have worked.
             Change::Like(..)
@@ -1020,6 +1288,46 @@ impl App {
             | Change::Rename { .. }
             | Change::Picture { .. }
             | Change::Keep { .. } => self.ask(Library::playlists),
+        }
+        if self.is_away && !self.is_demo {
+            self.notify();
+        }
+    }
+
+    /// Lets Windows say it, because the window is closed.
+    fn notify(&self) {
+        let (Some((text, _)), Ok(notifier)) = (&self.said, Notifier::new(identity::APP_ID)) else { return };
+        let toast = Toast { title: "One change is not on Spotify", body: text, picture: None, tag: "change" };
+        let _ = notifier.show(&toast, Arc::new(|_| {}));
+    }
+
+    /// Shows a playlist in the library as soon as it is added, so that nobody presses twice.
+    fn keep_playlist(&mut self, playlist: Uri) {
+        if self.playlist(playlist).is_some() {
+            return;
+        }
+        // One that was only just removed is the same as before. An own one stays the
+        // listener's own, but it comes back to the top and is not on the profile any more.
+        if let Some(entry) = self.removed.get(&playlist).cloned() {
+            return self.playlists.insert(0, Playlist { public: false, folders: Arc::default(), ..entry });
+        }
+        let head = self.pages.get(&Source::Item(playlist)).map(|page| page.head.clone()).unwrap_or_default();
+        let head = if head.title.is_empty() { self.listed(playlist).unwrap_or(head) } else { head };
+        self.enlist(playlist, &head, false);
+    }
+
+    /// More about a playlist has come. Maybe it was put into the library without that.
+    fn name_playlist(&mut self, uri: Uri, head: &Head) {
+        let is_vague = |entry: &&mut Playlist| entry.uri == uri && (entry.name.is_empty() || entry.total == 0);
+        // A page without a name knows no better.
+        if head.title.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.playlists.iter_mut().find(is_vague) {
+            entry.name = head.title.as_str().into();
+            entry.description = head.subtitle.as_str().into();
+            (entry.images, entry.total) = (head.images.clone(), head.total as u32);
+            self.keep_library();
         }
     }
 
@@ -1073,12 +1381,13 @@ impl App {
             Event::Finished(_) => {
                 self.remember(false);
                 self.mark(Duration::ZERO, false);
-                if self.dj.on {
-                    self.next_set();
-                }
+                self.song_over();
             }
             Event::Volume(volume) => {
-                self.volume = volume;
+                if (self.volume - volume).abs() > 0.004 {
+                    self.volume = volume;
+                    self.volume_changed();
+                }
                 self.keep_volume();
             }
             Event::Quality(quality) => self.quality = quality,
@@ -1111,6 +1420,7 @@ impl App {
         (self.listened, self.noted) = (Duration::ZERO, self.foreign.is_some());
         self.times = self.queue.current().map_or(0, |track| self.history.times(track));
         self.announce_next();
+        self.prepare();
     }
 
     /// Somebody chose another song: the listener on a phone, or a friend in the group.
@@ -1137,7 +1447,11 @@ impl App {
 
     /// Shows a song from outside as the one that plays.
     fn visit(&mut self, track: Track) {
-        if self.is_shared() { self.queue.visit(track) } else { self.queue.replace(track) }
+        if self.is_shared() {
+            return self.queue.visit(track);
+        }
+        self.growing = None;
+        self.queue.replace(track);
     }
 
     fn known(&self, uri: Uri) -> Option<&Track> {
@@ -1184,8 +1498,7 @@ impl App {
 
     /// What Rustle plays next. A guest leaves that to the others.
     fn announce_next(&self) {
-        let next = self.queue.next().filter(|_| !self.is_guest());
-        self.command(Command::SetNext(next.map(|track| track.uri)));
+        self.command(Command::SetNext(self.following().filter(|_| !self.is_guest())));
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -1210,8 +1523,12 @@ impl App {
                 // Try the next one, but do not run through a whole list that is unavailable.
                 let first_time = self.notice.is_none();
                 self.notice = Some("Spotify could not play that song.".into());
-                if first_time && let Some(next) = self.queue.advance(true) {
-                    self.load(&next);
+                if first_time {
+                    match self.queue.advance(true) {
+                        Some(next) => self.load(&next),
+                        None if self.dj.on => self.next_set(false),
+                        None => {}
+                    }
                 }
                 return;
             }
@@ -1238,11 +1555,31 @@ impl App {
         self.mark(Duration::ZERO, false);
         (self.listened, self.noted, self.foreign) = (Duration::ZERO, false, None);
         self.loading = Some(track.uri);
-        let next = self.queue.next().map(|track| track.uri);
+        let next = self.following();
         self.command(Command::Load { item: track.uri, position: Duration::ZERO, playing: true, next });
         if self.engine.is_none() && self.notice.is_none() {
             self.notice = Some("The player is still starting. Try again in a moment.".into());
         }
+    }
+
+    /// Whether something the listener has changed is still on its way to Spotify.
+    pub fn is_sending(&self) -> bool {
+        self.unanswered > 0
+    }
+
+    /// The window closes, but something is still on its way. The music ends all the same.
+    pub fn vanish(&mut self) {
+        (self.show, self.is_away) = (Show::Over, true);
+        self.dj_off();
+        self.engine = None;
+        self.mark(self.position(), false);
+    }
+
+    /// Somebody wants to see the window again before that was over.
+    pub fn come_back(&mut self) {
+        self.show = if self.reduced { Show::Over } else { Show::Coming(0.0) };
+        self.is_away = false;
+        self.start_player();
     }
 
     /// The window closes. What was heard of the last song counts too, and so does a setting
@@ -1278,6 +1615,10 @@ impl App {
     }
 
     pub fn act(&mut self, action: Action, time: f64, dj_button: f32) {
+        if matches!(action, Action::PlayPause | Action::Next | Action::Previous | Action::Jump(_)) {
+            // The listener does not wait any more for the list that was to play next.
+            self.play_when_ready = None;
+        }
         match action {
             Action::Open(view) => {
                 if let View::Page(source) = &view {
@@ -1293,6 +1634,14 @@ impl App {
                     self.trail[self.step] = view;
                     return;
                 }
+                if let (View::Circle(one, _), View::Circle(other, side)) = (self.view(), &view)
+                    && one == other
+                {
+                    // The other half of the same page.
+                    let from = if *side == Side::Following { 1.0 } else { -1.0 };
+                    self.trail[self.step] = view;
+                    return self.turn_page(from);
+                }
                 self.go(view);
             }
             Action::Toggle(view) => {
@@ -1306,6 +1655,10 @@ impl App {
                 self.act(action, time, dj_button);
             }
             Action::Like(track) => self.like(track),
+            Action::Follow(someone) => self.toggle_follow(someone),
+            Action::NeedAudience(playlist) => self.need_audience(playlist),
+            Action::RetryPeople => self.retry_people(),
+            Action::RetryAlbums => self.retry_albums(),
             Action::Ask(dialog) => self.dialog = Some(dialog),
             Action::Change(change) => self.change(change),
             Action::Copy(text, said) => {
@@ -1319,11 +1672,14 @@ impl App {
             }
             Action::RetryLyrics => self.words = None,
             Action::Quote(quote) => self.quote = quote,
+            // What is on top goes first.
+            Action::Back if self.dj.swoosh.is_open() => self.dj_stage(false, time, dj_button),
             Action::Back if self.can_go(false) => {
                 self.step -= 1;
                 self.turn_page(-1.0);
             }
             Action::Forward if self.can_go(true) => {
+                self.dj_stage(false, time, dj_button);
                 self.step += 1;
                 self.turn_page(1.0);
             }
@@ -1362,11 +1718,7 @@ impl App {
             Action::PlayAll(source) => {
                 self.play_when_ready = None;
                 self.open(&source);
-                if self.pages.get(&source).is_some_and(|page| page.complete) {
-                    self.play_page(&source, None);
-                } else {
-                    self.play_when_ready = Some(source);
-                }
+                self.play_page(&source, None);
             }
             Action::Add(track) if self.is_shared() => self.add_for_all(track),
             Action::Add(track) => {
@@ -1382,7 +1734,7 @@ impl App {
                 (0..=index).for_each(|_| self.command(Command::Skip { forward: true }));
             }
             Action::Jump(Place::Own(index)) => {
-                self.dj.speaking = None;
+                self.cut_in();
                 self.skipped();
                 if let Some(track) = self.queue.jump(index) {
                     self.load(&track);
@@ -1404,17 +1756,23 @@ impl App {
             }
             Action::Previous if self.is_guest() => self.command(Command::Skip { forward: false }),
             Action::Next => {
-                if self.dj.speaking.take().is_some() {
-                    return self.spoken();
+                if self.dj.is_talking() {
+                    return self.enough();
                 }
                 self.skipped();
+                if self.dj_skips() {
+                    return;
+                }
                 match self.queue.advance(true) {
                     Some(track) => self.load(&track),
-                    None if self.dj.on => {
-                        self.command(Command::Pause);
-                        self.next_set();
-                    }
                     None => self.command(Command::Pause),
+                }
+            }
+            // Once more the song that he is talking about.
+            Action::Previous if self.dj.is_talking() && self.queue.current().is_some() => {
+                self.cut_in();
+                if let Some(track) = self.queue.current().cloned() {
+                    self.load(&track);
                 }
             }
             Action::Previous => {
@@ -1463,17 +1821,19 @@ impl App {
                 }
             }
             Action::OtherSongs if self.is_shared() => {}
-            Action::OtherSongs => {
-                self.command(Command::Pause);
-                self.mark(self.position(), false);
-                if self.dj.on { self.next_set() } else { self.dj_on() }
+            Action::OtherSongs => self.other_songs(),
+            Action::OwnDj(own) => self.choose_dj(own),
+            Action::TogglePanel => {
+                // Behind the DJ's stage nobody sees that it is open.
+                let open = self.dj.swoosh.is_open() || !self.is_panel_open();
+                self.dj_stage(false, time, dj_button);
+                // The panel makes room for the lyrics, so asking for it closes them.
+                if *self.view() == View::Lyrics {
+                    self.act(Action::Toggle(View::Lyrics), time, dj_button);
+                }
+                let shown = if self.is_narrow { &mut self.peek } else { &mut self.panel };
+                *shown = open;
             }
-            // The panel makes room for the lyrics, so asking for it closes them.
-            Action::TogglePanel if *self.view() == View::Lyrics => {
-                self.panel = true;
-                self.act(Action::Toggle(View::Lyrics), time, dj_button);
-            }
-            Action::TogglePanel => self.panel = !self.panel,
             Action::Immerse(on) => {
                 self.immersed = on;
                 self.post.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
@@ -1488,8 +1848,17 @@ impl App {
             Action::Period(period) => self.set_period(period),
             Action::Span(span) => self.stats.span = span,
             Action::RetryFavourites => self.ask_favourites_again(),
+            Action::RetryProfile => self.read_profile(),
+            Action::ChooseFace => self.open_chooser(),
+            Action::PickPhoto => self.pick_photo(),
+            Action::Photo(file) => self.read_photo(file),
+            Action::TurnPhoto => self.turn_photo(),
+            Action::Face(portrait) => self.choose_face(portrait),
             Action::SignIn => self.ask(Library::sign_in),
-            Action::Reconnect => self.ask(Library::reconnect),
+            Action::Reconnect => {
+                self.try_at = None;
+                self.ask(Library::reconnect);
+            }
             Action::SignOut => {
                 self.recent = Recent::default();
                 if !self.is_demo {
@@ -1501,6 +1870,8 @@ impl App {
                 self.settings.romanize = on;
                 self.save_soon();
             }
+            Action::Translate(language) => self.translate(language),
+            Action::Languages => self.look_for_languages(),
             Action::NeedCover(url) => self.cover(url),
             Action::Sort(source, order) => {
                 if let Some(page) = self.pages.get_mut(&source) {
@@ -1553,7 +1924,7 @@ impl App {
 
     /// Saves changes, and brings a new sound to the player without disturbing the music.
     fn save_and_tune(&mut self) {
-        if self.save_at.is_some_and(|at| at <= Instant::now()) {
+        if self.is_due(self.save_at) {
             self.save_at = None;
             if !self.is_demo {
                 self.settings.save(&self.folder);
@@ -1567,12 +1938,12 @@ impl App {
             }
         }
         // The player would lose the group on the way.
-        if self.tuning != Tuned::Waiting || self.playing || self.dj.speaking.is_some() || self.is_shared() {
+        let is_busy = self.playing || self.dj.is_talking() || self.dj.waiting;
+        if self.tuning != Tuned::Waiting || is_busy || self.is_shared() {
             return;
         }
-        match QUIET_FOR.checked_sub(self.position_at.elapsed()) {
-            Some(left) if !left.is_zero() => self.post.ctx.request_repaint_after(left + Duration::from_millis(20)),
-            _ => self.retune(),
+        if self.is_due(Some(self.position_at + QUIET_FOR)) {
+            self.retune();
         }
     }
 
@@ -1592,6 +1963,7 @@ impl App {
 
     fn turn_page(&mut self, from: f32) {
         (self.view_at, self.view_from) = (Instant::now(), from);
+        (self.quote, self.peek) = (None, false);
         // Another day may have begun since the numbers were counted.
         self.count_again();
     }
@@ -1616,8 +1988,8 @@ impl App {
     }
 
     pub fn play_pause(&mut self) {
-        if self.dj.speaking.take().is_some() {
-            return self.spoken();
+        if self.dj.is_talking() {
+            return self.hold_dj();
         }
         if self.playing {
             self.mark(self.position(), false);
@@ -1632,14 +2004,15 @@ impl App {
 
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
+        self.volume_changed();
         self.keep_volume();
         self.command(Command::SetVolume(self.volume));
     }
 
     pub fn system(&mut self, event: &SystemEvent, time: f64) {
         let action = match event {
-            SystemEvent::Play if !self.playing => Action::PlayPause,
-            SystemEvent::Pause | SystemEvent::Stop if self.playing => Action::PlayPause,
+            SystemEvent::Play if !self.is_busy() => Action::PlayPause,
+            SystemEvent::Pause | SystemEvent::Stop if self.is_busy() => Action::PlayPause,
             SystemEvent::PlayPause => Action::PlayPause,
             SystemEvent::Next => Action::Next,
             SystemEvent::Previous => Action::Previous,
@@ -1662,72 +2035,6 @@ impl App {
 
     fn library_loading(&self) -> bool {
         self.pages.values().any(|page| !page.complete && page.failed.is_none())
-    }
-
-    fn dj_on(&mut self) {
-        (self.dj.on, self.dj.greeted) = (true, false);
-        let playlists: Vec<Source> =
-            self.playlists.iter().take(DJ_PLAYLISTS).map(|playlist| Source::Item(playlist.uri)).collect();
-        self.open(&Source::Liked);
-        for source in &playlists {
-            self.open(source);
-        }
-        self.command(Command::Pause);
-        self.mark(self.position(), false);
-        if self.library_loading() {
-            self.dj.waiting = true;
-            self.dj.line = "Give me a moment to look through your library ...".into();
-        } else {
-            self.next_set();
-        }
-    }
-
-    pub fn dj_off(&mut self) {
-        (self.dj.on, self.dj.waiting, self.dj.speaking) = (false, false, None);
-        self.dj.set.clear();
-    }
-
-    /// Plans five songs and announces the first one. The music starts when the line is over.
-    fn next_set(&mut self) {
-        self.dj.waiting = false;
-        let liked: HashSet<Uri> = self.pages.get(&Source::Liked).into_iter().flat_map(songs).collect();
-        let is_list = |source: &Source| match source {
-            Source::Liked => true,
-            Source::Item(uri) => uri.kind() == Kind::Playlist,
-            Source::Search(_) | Source::Radio(_) | Source::Songs(_) | Source::Mix(_) => false,
-        };
-        let library: Vec<Track> = self
-            .pages
-            .iter()
-            .filter(|(source, _)| is_list(source))
-            .flat_map(|(_, page)| page.tracks.iter().cloned())
-            .collect();
-        self.dj.set = dj::plan(&library, &liked, &self.history, now(), seed());
-        let Some((slot, first)) = self.dj.set.first().cloned() else {
-            self.dj_off();
-            self.dj.line = "I couldn't find enough songs. Like a few songs or add some playlists first.".into();
-            return;
-        };
-        let hour = (self.hour)().into();
-        self.dj.line = self.dj.host.line(!self.dj.greeted, slot, &first, hour, seed() >> 8);
-        self.dj.greeted = true;
-        let post = self.post.clone();
-        // Tests and the demo stay silent, but take the time a line needs.
-        let volume = if self.is_demo { 0.0 } else { f64::from(self.volume.max(0.2)) };
-        self.dj.speaking = Some(speak(self.dj.line.clone(), volume, move || post.send(Msg::Spoken)));
-    }
-
-    fn spoken(&mut self) {
-        self.dj.speaking = None;
-        if !self.dj.on || self.dj.set.is_empty() {
-            return;
-        }
-        let set: Vec<Track> = self.dj.set.iter().map(|(_, track)| track.clone()).collect();
-        // The set has its own order, and it has to end so that the DJ can speak again.
-        (self.queue.shuffle, self.queue.repeat) = (false, Repeat::Off);
-        if let Some(track) = self.queue.play(set, Some(0), 1) {
-            self.load(&track);
-        }
     }
 }
 
@@ -1785,10 +2092,278 @@ pub fn picture(images: &[Image], pixels: f32) -> Option<Arc<str>> {
 mod tests {
     use super::*;
 
+    fn app() -> App {
+        App::new(&egui::Context::default(), std::env::temp_dir().join("rustle-tests-without-files"), true)
+    }
+
+    /// A long playlist of which nothing has come yet.
+    fn on_its_way(app: &mut App) -> Source {
+        let source = Source::Item(Uri::new(Kind::Playlist, "1OnItsWay0000000000001").unwrap());
+        app.pages.insert(source.clone(), Page::default());
+        source
+    }
+
+    fn songs(numbers: std::ops::Range<usize>) -> Vec<Track> {
+        numbers.map(demo::track).collect()
+    }
+
+    fn said(app: &App) -> &str {
+        app.said.as_ref().map_or("", |(text, _)| text)
+    }
+
+    #[test]
+    fn a_list_plays_before_all_of_it_is_here() {
+        let mut app = app();
+        let source = on_its_way(&mut app);
+        app.act(Action::PlayAll(source.clone()), 0.0, 0.8);
+        assert!(app.queue.current().is_none());
+        app.news(News::Songs(source.clone(), songs(0..5)));
+        assert_eq!(app.queue.current().unwrap().uri, demo::track(0).uri, "it begins with the first songs");
+        app.news(News::Songs(source.clone(), songs(5..9)));
+        assert_eq!(app.queue.upcoming().len(), 8, "and the others join");
+        app.news(News::Complete(source.clone()));
+        app.news(News::Songs(source, songs(9..12)));
+        assert_eq!(app.queue.upcoming().len(), 8);
+
+        // Nor do they join another list.
+        let source = on_its_way(&mut app);
+        app.news(News::Songs(source.clone(), songs(0..5)));
+        app.act(Action::PlayPage(source.clone(), Some(2)), 0.0, 0.8);
+        app.act(Action::PlayPage(Source::Liked, Some(0)), 0.0, 0.8);
+        let count = app.queue.upcoming().len();
+        app.news(News::Songs(source, songs(5..9)));
+        assert_eq!(app.queue.upcoming().len(), count);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_played_says_so_and_does_not_start_later() {
+        let mut app = app();
+        let source = on_its_way(&mut app);
+        app.act(Action::PlayAll(source.clone()), 0.0, 0.8);
+        app.news(News::Failed(source.clone(), "Spotify did not answer in time.".into()));
+        assert_eq!(said(&app), "That cannot be played now. Spotify did not answer in time.");
+        app.news(News::Songs(source.clone(), songs(0..5)));
+        assert!(app.queue.current().is_none(), "opening it later is no wish to hear it");
+
+        let source = on_its_way(&mut app);
+        app.act(Action::PlayAll(source.clone()), 0.0, 0.8);
+        app.news(News::Complete(source));
+        assert_eq!(said(&app), NOTHING_TO_PLAY);
+
+        // Whoever does something else in the meantime does not wait for it any more.
+        let source = on_its_way(&mut app);
+        app.act(Action::PlayAll(source.clone()), 0.0, 0.8);
+        app.act(Action::Next, 0.0, 0.8);
+        app.news(News::Songs(source, songs(0..5)));
+        assert!(app.queue.current().is_none());
+    }
+
+    #[test]
+    fn a_sorted_page_stays_sorted_while_it_grows() {
+        let mut app = app();
+        let source = on_its_way(&mut app);
+        app.news(News::Songs(source.clone(), songs(0..10)));
+        app.act(Action::Sort(source.clone(), Order::Newest), 0.0, 0.8);
+        app.news(News::Songs(source.clone(), songs(10..40)));
+        let dates: Vec<_> = app.pages[&source].tracks.iter().map(|track| track.album.released).collect();
+        assert!(dates.len() == 40 && dates.is_sorted_by(|one, next| one >= next), "{dates:?}");
+    }
+
+    #[test]
+    fn nothing_comes_back_after_signing_out() {
+        let mut app = app();
+        assert!(!app.playlists.is_empty() && !app.liked.is_empty());
+        app.news(News::Account(Account::SignedOut));
+        for news in [demo::library(), demo::profile(), demo::saved(), News::Songs(Source::Liked, songs(0..5))] {
+            app.news(news);
+        }
+        let create = Change::Create { name: "Too late".into(), songs: Vec::new(), private: false };
+        let uri = Uri::new(Kind::Playlist, "1TooLate00000000000001").unwrap();
+        app.news(News::Changed(create, Ok(Outcome::Created(uri))));
+        assert!(app.playlists.is_empty() && app.profile.is_none() && app.albums.is_none() && app.liked.is_empty());
+
+        // A page that was opened in between is read again for whoever signs in.
+        app.pages.insert(Source::Liked, Page::default());
+        app.news(News::Account(Account::Online));
+        app.news(demo::library());
+        assert!(!app.playlists.is_empty() && app.pages[&Source::Liked].complete);
+    }
+
+    /// An app that waits for Spotify, which the demo never has to. Nobody answers.
+    fn waiting() -> App {
+        let mut app = app();
+        app.is_demo = false;
+        app
+    }
+
+    #[test]
+    fn a_page_that_was_opened_too_early_is_read_once() {
+        let mut app = waiting();
+        app.news(News::Account(Account::SignedOut));
+        app.act(Action::Open(View::Page(Source::Liked)), 0.0, 0.8);
+        assert!(app.pages.is_empty(), "nobody is there who could ask");
+        // Asking without an account says so again, which does not change the page.
+        app.news(News::Account(Account::SignedOut));
+        assert_eq!(*app.view(), View::Page(Source::Liked));
+        app.news(News::Account(Account::Connecting));
+        app.news(News::Account(Account::Online));
+        assert!(app.pages.contains_key(&Source::Liked));
+    }
+
+    #[test]
+    fn two_failures_read_a_list_once() {
+        let mut app = waiting();
+        let refused = || News::Changed(Change::Like(demo::track(3).uri, false), Err("No.".into()));
+        app.news(refused());
+        assert!(app.pages[&Source::Liked].tracks.is_empty(), "it is read again");
+        app.news(News::Songs(Source::Liked, songs(0..5)));
+        app.news(refused());
+        app.news(News::Songs(Source::Liked, songs(5..9)));
+        assert_eq!(app.pages[&Source::Liked].tracks.len(), 9, "the first answer goes on");
+    }
+
+    #[test]
+    fn rustle_waits_longer_while_spotify_lets_it_in_but_does_not_answer() {
+        let mut app = waiting();
+        let wait = |app: &mut App| {
+            app.news(News::Account(Account::Online));
+            app.news(News::Account(Account::Offline("Spotify did not answer in time.".into())));
+            app.try_at.unwrap().saturating_duration_since(Instant::now()).as_secs()
+        };
+        let waits = [0; 4].map(|_| wait(&mut app));
+        assert!(waits.is_sorted_by(|one, next| *next > one + 3), "{waits:?}");
+        app.news(demo::library());
+        assert!(wait(&mut app) <= TRY_AGAIN);
+    }
+
+    #[test]
+    fn songs_that_only_wait_in_the_queue_are_known_too() {
+        let mut app = app();
+        // None of the pages has this one.
+        let new = Track { uri: Uri::new(Kind::Track, "1OnlyInTheQueue0000001").unwrap(), ..demo::track(0) };
+        app.act(Action::Add(new.clone()), 0.0, 0.8);
+        let create = |songs| Change::Create { name: "New".into(), songs, private: false };
+        let uri = |number: usize| Uri::new(Kind::Playlist, &format!("1New{number:018}")).unwrap();
+        app.news(News::Changed(create(vec![new.uri]), Ok(Outcome::Created(uri(1)))));
+        assert_eq!((app.playlists[0].total, app.pages[&Source::Item(uri(1))].tracks.len()), (1, 1));
+        // And what nobody knows is not called empty.
+        let unknown = Uri::new(Kind::Track, "1NobodyKnowsThis000001").unwrap();
+        app.news(News::Changed(create(vec![unknown]), Ok(Outcome::Created(uri(2)))));
+        assert!(app.playlists[0].total == 1 && !app.pages.contains_key(&Source::Item(uri(2))));
+    }
+
+    #[test]
+    fn a_list_without_playable_songs_leaves_the_music_alone() {
+        let mut app = app();
+        app.act(Action::PlayPage(Source::Liked, Some(0)), 0.0, 0.8);
+        let playing = app.queue.current().unwrap().uri;
+        let source = on_its_way(&mut app);
+        let locked = songs(0..5).into_iter().map(|song| Track { playable: false, ..song }).collect();
+        app.news(News::Songs(source.clone(), locked));
+        app.news(News::Complete(source.clone()));
+        app.act(Action::PlayPage(source, None), 0.0, 0.8);
+        assert_eq!(said(&app), NOTHING_TO_PLAY);
+        assert_eq!(app.queue.current().map(|song| song.uri), Some(playing));
+    }
+
+    #[test]
+    fn signing_out_ends_the_dj_and_what_was_still_asked_for() {
+        let mut app = waiting();
+        app.act(Action::Dj, 0.0, 0.8);
+        assert!(app.dj.on);
+        app.unanswered = 1;
+        app.news(News::Account(Account::SignedOut));
+        assert!(!app.dj.on && !app.dj.waiting);
+        app.news(News::Account(Account::Online));
+        app.news(demo::library());
+        let count = app.playlists.len();
+        let create = || Change::Create { name: "New".into(), songs: Vec::new(), private: false };
+        let uri = Uri::new(Kind::Playlist, "1TooLate00000000000001").unwrap();
+        app.news(News::Changed(create(), Ok(Outcome::Created(uri))));
+        assert_eq!(app.playlists.len(), count, "the one before wanted that");
+        app.news(News::Changed(create(), Ok(Outcome::Created(uri))));
+        assert_eq!(app.playlists.len(), count + 1);
+    }
+
+    #[test]
+    fn what_is_here_stays_when_reading_it_again_goes_wrong() {
+        let mut app = app();
+        app.news(News::Saved(Err("No.".into())));
+        assert!(matches!(&app.albums, Some(Ok(albums)) if !albums.is_empty()));
+
+        // A list from before the press does not have the new playlist yet.
+        let uri = Uri::new(Kind::Playlist, "1JustAdded000000000001").unwrap();
+        app.keep_playlist(uri);
+        app.news(demo::library());
+        assert!(app.playlist(uri).is_none());
+        app.news(News::Changed(Change::Keep { playlist: uri, keep: true }, Ok(Outcome::Done)));
+        assert!(app.playlist(uri).is_some());
+    }
+
+    #[test]
+    fn a_deleted_playlist_can_be_brought_back() {
+        let mut app = app();
+        let own = app.playlists.iter().rfind(|playlist| playlist.owned && playlist.public).unwrap().clone();
+        let on_profile = |app: &App| {
+            let you = app.profile.as_ref().unwrap();
+            (you.playlists.iter().any(|listed| listed.uri == own.uri), you.total.unwrap())
+        };
+        let (was_there, total) = on_profile(&app);
+        assert!(was_there);
+        app.change(Change::Keep { playlist: own.uri, keep: false });
+        assert!(app.playlist(own.uri).is_none());
+        assert_eq!(on_profile(&app), (false, total - 1));
+        app.change(Change::Keep { playlist: own.uri, keep: true });
+        let back = &app.playlists[0];
+        assert_eq!((back.uri, &back.name, back.total), (own.uri, &own.name, own.total));
+        assert!(back.owned && back.editable, "it is still the listener's own");
+    }
+
+    #[test]
+    fn a_playlist_that_is_added_shows_at_once_and_gets_its_name() {
+        let mut app = app();
+        let uri = Uri::new(Kind::Playlist, "1Unknown00000000000001").unwrap();
+        app.keep_playlist(uri);
+        app.keep_playlist(uri);
+        assert_eq!(app.playlists.iter().filter(|entry| entry.uri == uri).count(), 1, "pressed twice");
+        assert!(app.playlists[0].name.is_empty());
+        let head = Head { title: "Far away".into(), total: 31, ..Head::default() };
+        app.news(News::Head(Source::Item(uri), head));
+        assert_eq!((&*app.playlists[0].name, app.playlists[0].total), ("Far away", 31));
+        app.playlists[0].total = 0;
+        app.news(News::Head(Source::Item(uri), Head::default()));
+        assert_eq!(&*app.playlists[0].name, "Far away", "a name is not lost again");
+        app.news(News::Changed(Change::Keep { playlist: uri, keep: true }, Err("No.".into())));
+        assert!(app.playlist(uri).is_none(), "Spotify did not want it");
+
+        // A profile that is open tells the name sooner.
+        app.act(Action::Open(View::Person("person2".into())), 0.0, 0.8);
+        app.keep_people();
+        let listed = app.person("person2").unwrap().here.as_ref().unwrap().playlists[0].clone();
+        app.keep_playlist(listed.uri);
+        assert_eq!(app.playlists[0].name, listed.name);
+    }
+
+    #[test]
+    fn hearts_tell_why_they_do_not_work_and_try_again() {
+        let mut app = app();
+        let song = demo::track(3);
+        let page = app.pages.get_mut(&Source::Liked).unwrap();
+        (page.complete, page.failed) = (false, Some("Spotify did not answer in time.".into()));
+        app.like(song.clone());
+        assert_eq!(said(&app), "Spotify did not answer in time. Reading your liked songs again ...");
+        assert!(app.pages[&Source::Liked].complete);
+
+        let album = demo::track(3).album;
+        app.albums = Some(Err("Spotify did not answer in time.".into()));
+        app.save_album(album);
+        assert_eq!(said(&app), "Spotify did not answer in time. Reading your albums again ...");
+        assert!(matches!(&app.albums, Some(Ok(albums)) if !albums.is_empty()));
+    }
+
     #[test]
     fn the_last_song_counts_when_the_window_closes() {
-        let folder = std::env::temp_dir().join("rustle-tests-without-files");
-        let mut app = App::new(&egui::Context::default(), folder, true);
+        let mut app = app();
         let song = crate::demo::track(1);
         let before = app.history.times(&song);
         app.queue.play(vec![song.clone()], Some(0), 0);

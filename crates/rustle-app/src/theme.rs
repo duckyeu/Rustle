@@ -43,6 +43,8 @@ pub fn heavy(size: f32) -> FontId {
 
 /// Uses the fonts that come with Windows. Without them, the built-in font steps in.
 pub fn install(ctx: &egui::Context) {
+    // Everything is made for the sizes the window can have, and zooming would leave them.
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
     let mut fonts = FontDefinitions::default();
     let folder = std::env::var_os("SystemRoot").map(|root| std::path::Path::new(&root).join("Fonts"));
     let mut load = |file: &str, name: &str| {
@@ -97,8 +99,30 @@ pub fn line(p: &Painter, at: Pos2, anchor: Align2, text: &str, font: FontId, col
     rect
 }
 
+/// Like [`line`], but on as many lines as it takes. What Rustle has to say is never cut off.
+pub fn lines(p: &Painter, at: Pos2, anchor: Align2, text: &str, font: FontId, color: Color32, width: f32) -> Rect {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, width.max(8.0));
+    job.halign = anchor.x();
+    let galley = p.layout_job(job);
+    let rect = anchor.anchor_size(at, galley.size());
+    p.galley(pos2(at.x, rect.top()), galley, color);
+    rect
+}
+
 pub fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
     a.lerp_to_gamma(b, amount.clamp(0.0, 1.0))
+}
+
+/// The same color, but never so bright that light words on it cannot be read.
+pub fn behind_words(color: Color32) -> Color32 {
+    const BRIGHTEST: f32 = 0.10;
+    let light = egui::Rgba::from(color);
+    let bright = 0.2126 * light.r() + 0.7152 * light.g() + 0.0722 * light.b();
+    if bright <= BRIGHTEST {
+        return color;
+    }
+    let [r, g, b] = [light.r(), light.g(), light.b()].map(|part| part * BRIGHTEST / bright);
+    egui::Rgba::from_rgb(r, g, b).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +162,11 @@ pub enum Icon {
     Picture,
     People,
     Chart,
+    Turn,
+    Lock,
+    Globe,
+    Check,
+    Translate,
 }
 
 /// Rustle's own icons, drawn on a grid that runs from -1 to 1.
@@ -325,6 +354,38 @@ pub fn turned(p: &Painter, icon: Icon, center: Pos2, size: f32, color: Color32, 
         Icon::Person => {
             ring(0.0, -0.38, 0.4);
             path(&[(-0.75, 0.82), (-0.62, 0.42), (-0.25, 0.24), (0.25, 0.24), (0.62, 0.42), (0.75, 0.82)]);
+        }
+        Icon::Turn => {
+            // Most of a circle, which ends in an arrow to the right.
+            let round = (0..=20).map(|i| Vec2::angled(0.34 + 0.258 * i as f32) * 0.76);
+            let round: Vec<(f32, f32)> = round.map(|point| (point.x, point.y)).collect();
+            path(&round);
+            path(&[(0.92, -0.72), (0.92, -0.14), (0.34, -0.14)]);
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(at(-0.66, -0.1), at(0.66, 0.84));
+            p.rect_stroke(body, size * 0.12, stroke, egui::StrokeKind::Middle);
+            let arch = (0..=12).map(|i| Vec2::angled(std::f32::consts::PI * (1.0 + i as f32 / 12.0)) * 0.4);
+            let arch = arch.map(|point| (point.x, point.y - 0.46));
+            path(&[(-0.4, -0.1)].into_iter().chain(arch).chain([(0.4, -0.1)]).collect::<Vec<_>>());
+            p.circle_filled(at(0.0, 0.36), size * 0.075, color);
+        }
+        Icon::Globe => {
+            ring(0.0, 0.0, 0.84);
+            // A line of longitude on both sides, and the equator.
+            let round = (0..=24).map(|i| Vec2::angled(std::f32::consts::TAU * i as f32 / 24.0));
+            path(&round.map(|point| (0.38 * point.x, 0.84 * point.y)).collect::<Vec<_>>());
+            path(&[(-0.82, 0.0), (0.82, 0.0)]);
+        }
+        Icon::Check => path(&[(-0.74, 0.08), (-0.24, 0.56), (0.76, -0.5)]),
+        Icon::Translate => {
+            // A sign from the East, and a letter from the West.
+            path(&[(-0.95, -0.56), (0.15, -0.56)]);
+            path(&[(-0.4, -0.88), (-0.4, -0.56)]);
+            path(&[(-0.08, -0.54), (-0.3, -0.06), (-0.9, 0.36)]);
+            path(&[(-0.72, -0.54), (-0.5, -0.08), (-0.04, 0.24)]);
+            path(&[(0.06, 0.9), (0.48, -0.1), (0.9, 0.9)]);
+            path(&[(0.22, 0.56), (0.74, 0.56)]);
         }
         Icon::Back => path(&[(0.3, -0.65), (-0.35, 0.0), (0.3, 0.65)]),
         Icon::Forward => path(&[(-0.3, -0.65), (0.35, 0.0), (-0.3, 0.65)]),

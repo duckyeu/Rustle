@@ -26,7 +26,7 @@ use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 
 use brain::{Brain, Input, Output};
-pub use install::{Build, Home, InstallError};
+pub use install::{Build, Home, InstallError, PROGRAM};
 
 /// What the setup screen has to know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,18 +3,24 @@
 
 mod anim;
 mod app;
+mod art;
 mod browse;
 mod charts;
+mod chooser;
+mod circle;
 mod demo;
 mod dialog;
 mod discover;
 mod dj;
+mod figures;
 mod flight;
 mod friends;
+mod languages;
 mod lyrics;
 mod menu;
 mod moods;
 mod playback;
+mod profile;
 mod qr;
 mod queue;
 mod settings;
@@ -29,7 +35,7 @@ mod whirl;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, UserAttentionType, ViewportCommand};
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
@@ -43,6 +49,10 @@ use rustle_win::{SystemEvent, identity, instance};
 
 use app::{App, Msg};
 
+/// For so long Rustle outlives its window if something is still on its way to Spotify. A
+/// picture on a slow line takes a while.
+const STAYS: Duration = Duration::from_secs(150);
+
 /// The parts of Windows around the window. Each one may be missing without harm.
 struct Shell {
     host: Option<Host>,
@@ -52,6 +62,8 @@ struct Shell {
 }
 
 impl Shell {
+    const NOTHING: (Option<Uri>, bool, u64) = (None, false, u64::MAX);
+
     fn attach(window: isize, app: &App, instance: &str) -> Self {
         let post = app.post();
         let sink: rustle_win::EventSink = Arc::new(move |event| post.send(Msg::System(event)));
@@ -66,14 +78,14 @@ impl Shell {
             host: Host::start(tray, sink.clone()).ok(),
             media: MediaControls::attach(window, sink.clone()).ok(),
             taskbar: Taskbar::attach(window, 32, [0xF6, 0xEF, 0xEA], sink).ok(),
-            shown: (None, false, u64::MAX),
+            shown: Self::NOTHING,
         }
     }
 
     /// Tells Windows what is playing, but only what has changed.
     fn update(&mut self, app: &App) {
         let track = app.queue.current();
-        let state = (track.map(|track| track.uri), app.playing, app.position().as_secs());
+        let state = (track.map(|track| track.uri), app.is_busy(), app.position().as_secs());
         if state == self.shown {
             return;
         }
@@ -112,6 +124,8 @@ struct Rustle {
     shell: Option<Shell>,
     /// Tells copies of Rustle apart that may run at the same time.
     instance: &'static str,
+    /// The window is gone, but Rustle still finishes something, until then at the latest.
+    stays_until: Option<Instant>,
 }
 
 impl Rustle {
@@ -124,9 +138,45 @@ impl Rustle {
             show.leave();
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.request_repaint();
-        } else if !asked && (show.is_gone() || hidden && show.is_leaving()) {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else if asked || self.stays_until.is_some() || show.is_gone() || hidden && show.is_leaving() {
+            if self.stays(ctx, asked) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else if !asked {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
         }
+    }
+
+    /// What the listener has changed must not get lost because the window is closed. Then only
+    /// the icon in the tray stays, until Spotify has answered.
+    fn stays(&mut self, ctx: &egui::Context, asked: bool) -> bool {
+        if !self.app.is_sending() {
+            return false;
+        }
+        if let Some(until) = self.stays_until {
+            return !asked && Instant::now() < until;
+        }
+        self.stays_until = Some(Instant::now() + STAYS);
+        self.app.vanish();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        if let Some(shell) = &mut self.shell {
+            shell.update(&self.app);
+            shell.host.iter().for_each(|host| host.set_tooltip("Rustle is still saving to Spotify"));
+        }
+        true
+    }
+
+    /// Somebody wants to see the window.
+    fn show(&mut self, ctx: &egui::Context) {
+        if self.stays_until.take().is_some() {
+            self.app.come_back();
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            self.shell.iter_mut().for_each(|shell| shell.shown = Shell::NOTHING);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
     }
 }
 
@@ -140,18 +190,17 @@ impl eframe::App for Rustle {
         {
             self.shell = Some(Shell::attach(handle.hwnd.get(), &self.app, self.instance));
         }
-        if std::mem::take(&mut self.minimized) {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-        }
         let (time, hidden) = ctx.input(|input| (input.time, input.viewport().minimized == Some(true)));
+        // The window only appears after the first frame, and forgets what it was told before.
+        self.minimized &= !hidden;
+        if self.minimized {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            ctx.request_repaint();
+        }
         for event in self.app.receive() {
             match event {
                 SystemEvent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
-                SystemEvent::ShowWindow | SystemEvent::Launched(_) => {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
-                }
+                SystemEvent::ShowWindow | SystemEvent::Launched(_) => self.show(ctx),
                 event => self.app.system(&event, time),
             }
         }
@@ -223,7 +272,8 @@ fn main() -> eframe::Result {
         "Rustle",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(Rustle { app: App::new(&cc.egui_ctx, folder, is_demo), minimized, shell: None, instance }))
+            let app = App::new(&cc.egui_ctx, folder, is_demo);
+            Ok(Box::new(Rustle { app, minimized, shell: None, instance, stays_until: None }))
         }),
     )
 }

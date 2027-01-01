@@ -9,9 +9,10 @@ use rustle_spotify::{Group, Member, Together};
 
 use crate::anim::{self, appeared, ease_out, spring};
 use crate::app::{Action, App, Busy};
+use crate::profile;
 use crate::qr::Code;
 use crate::theme::{self as t, Icon, bold, line, regular};
-use crate::ui::{Actions, icon_button, input_line, part, portrait, press, scrolling, text_button};
+use crate::ui::{Actions, icon_button, input_line, part, portrait, press, scrolling, shy_button, text_button};
 
 const WIDE: f32 = 348.0;
 const EDGE: f32 = 22.0;
@@ -79,18 +80,23 @@ pub fn draw(app: &mut App, ui: &Ui, corner: Pos2, out: &mut Actions) {
     }
     let since = appeared(ui, id.with("opened"));
     let bounce = if app.reduced || since > 1.2 { 1.0 } else { spring(since * 1.5) };
-    let tall = ui.ctx().animate_value_with_time(id.with("tall"), height(app), if app.reduced { 0.0 } else { 0.22 });
+    let room = ui.ctx().content_rect().bottom() - corner.y - 8.0;
+    let tall = ui.ctx().animate_value_with_time(
+        id.with("tall"),
+        height(app, rows(app, room)),
+        if app.reduced { 0.0 } else { 0.22 },
+    );
     let rect = Rect::from_min_size(corner - vec2(WIDE, 26.0 * (1.0 - bounce)), vec2(WIDE, tall));
     let area = egui::Area::new(id).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false);
     area.show(ui.ctx(), |ui| {
         ui.set_opacity(shown);
-        ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        ui.allocate_rect(rect, egui::Sense::CLICK | egui::Sense::DRAG);
         ui.painter().add(ui.style().visuals.popup_shadow.as_shape(rect, 18));
         ui.painter().rect(rect, 18.0, t::MENU, Stroke::new(1.0, t::HOVER), StrokeKind::Inside);
         let ui = &mut part(ui, rect.shrink(1.0), "card");
         let inside = Rect::from_min_max(rect.min + vec2(EDGE, 0.0), pos2(rect.right() - EDGE, rect.bottom()));
         match app.party.group.clone() {
-            Some(group) => people(app, ui, inside, &group, out),
+            Some(group) => people(app, ui, inside, &group, rows(app, room), out),
             None => welcome(app, ui, inside, out),
         }
     });
@@ -107,13 +113,19 @@ pub fn draw(app: &mut App, ui: &Ui, corner: Pos2, out: &mut Actions) {
     }
 }
 
-fn height(app: &App) -> f32 {
+/// How many people are seen at once, so that the button below them stays inside the window.
+fn rows(app: &App, room: f32) -> usize {
+    let most = app.party.group.as_ref().map_or(0, |group| group.members.len().min(MOST));
+    (1..most).rev().find(|rows| height(app, rows + 1) <= room).map_or(most.min(1), |rows| rows + 1)
+}
+
+fn height(app: &App, rows: usize) -> f32 {
     let failed = if app.party.failed.is_some() { 44.0 } else { 0.0 };
     match &app.party.group {
         None => 408.0 + failed,
         Some(group) => {
             let code = if group.link.is_some() { CODE + INVITE } else { 0.0 };
-            138.0 + code + PERSON * group.members.len().min(MOST) as f32 + failed
+            138.0 + code + PERSON * rows as f32 + failed
         }
     }
 }
@@ -223,7 +235,7 @@ fn waves(app: &App, ui: &Ui, rect: Rect) {
     }
 }
 
-fn people(app: &App, ui: &mut Ui, place: Rect, group: &Group, out: &mut Actions) {
+fn people(app: &App, ui: &mut Ui, place: Rect, group: &Group, rows: usize, out: &mut Actions) {
     let host = group.members.iter().find(|member| member.host);
     let title = match host.filter(|_| !group.host) {
         Some(host) => format!("With {}", host.name),
@@ -247,7 +259,7 @@ fn people(app: &App, ui: &mut Ui, place: Rect, group: &Group, out: &mut Actions)
         y = card.bottom() + INVITE;
     }
     let list = Rect::from_min_size(pos2(place.left(), y), vec2(place.width(), PERSON * MOST as f32));
-    let list = list.with_max_y(y + PERSON * group.members.len().min(MOST) as f32);
+    let list = list.with_max_y(y + PERSON * rows as f32);
     let mut inner = ui.new_child(UiBuilder::new().max_rect(list).id_salt("people"));
     inner.set_clip_rect(list.expand2(vec2(8.0, 0.0)).intersect(ui.clip_rect()));
     inner.spacing_mut().item_spacing.y = 0.0;
@@ -278,7 +290,11 @@ fn person(app: &App, ui: &Ui, row: Rect, member: &Member, can_remove: bool, out:
     ui.painter().rect_filled(ground, 10.0, Color32::WHITE.gamma_multiply(0.05 * lit));
     let center = pos2(row.left() + 17.0, row.center().y);
     let face = Rect::from_center_size(center, Vec2::splat(34.0 * pop));
-    portrait(app, ui, face, 17, Some((&member.name, &member.images)), out);
+    // Rustle knows sooner than Spotify that the listener has a new picture.
+    match &app.profile {
+        Some(_) if member.you => profile::face(app, ui, face, out),
+        _ => portrait(app, ui, face, 17, Some((&member.name, &member.images)), out),
+    }
     if member.host {
         // A small sign on the picture of the host.
         let sign = center + vec2(12.0, 12.0);
@@ -297,9 +313,9 @@ fn person(app: &App, ui: &Ui, row: Rect, member: &Member, can_remove: bool, out:
     let width = row.right() - at.x - 34.0;
     line(ui.painter(), at - vec2(0.0, 8.0), Align2::LEFT_CENTER, &member.name, bold(14.0), t::TEXT, width);
     line(ui.painter(), at + vec2(0.0, 9.5), Align2::LEFT_CENTER, what, regular(12.0), t::MUTED, width);
-    if can_remove && !member.you && over {
+    if can_remove && !member.you {
         let at = pos2(row.right() - 14.0, row.center().y);
-        if icon_button(ui, at, 11.0, Icon::Close, &format!("Remove {}", member.name), false) {
+        if shy_button(ui, at, 11.0, Icon::Close, &format!("Remove {}", member.name), over) == Some(true) {
             out.push(Action::Together(Together::Remove(member.id.clone())));
         }
     }

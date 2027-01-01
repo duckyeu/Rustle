@@ -1,33 +1,39 @@
 //! Draws the window. Reads the app and collects what the listener wants to do.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::scroll_area::ScrollSource;
+use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Id, Key, Modifiers, PointerButton, Pos2, Rect, Response, Role, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Id, Key, Modifiers, PointerButton, Pos2, Rect, Response, Role, Sense,
+    Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
-use rustle_core::{ArtistRef, Folder, Image, Kind, Length, Playlist, ReleaseDate, Track, Uri};
+use rustle_core::{Artist, ArtistRef, Folder, Image, Kind, Length, Playlist, ReleaseDate, Track, Uri};
 use rustle_motion::{GUST_LEAVES, RIBBONS, SwooshFrame};
-use rustle_spotify::{Account, Change, Source};
+use rustle_spotify::{Account, Audience, Change, Source};
 
 use crate::anim::{self, arrive};
 use crate::app::{Action, App, CoverState, Dragged, Order, Page, Place, View, picture};
 use crate::browse::{self, Card};
+use crate::circle::{follow_button, follow_entry, star};
 use crate::dialog::{self, Dialog};
 use crate::menu::Menu;
 use crate::queue::Repeat;
 use crate::theme::{self as t, Icon, bold, line, regular};
 use crate::whirl::{self, Show};
-use crate::{flight, friends, lyrics, settings, statistics};
+use crate::{chooser, circle, flight, friends, lyrics, profile, settings, statistics};
 
 const TOP: f32 = 56.0;
 const PLAYER: f32 = 88.0;
 const GAP: f32 = 8.0;
 const LIBRARY: f32 = 264.0;
 const PANEL: f32 = 296.0;
+/// From this width on the panel stands beside the page. In a narrower window it lies on it,
+/// so that a page is never narrower than in the smallest window.
+const BROAD: f32 = 1164.0;
 const ROW: f32 = 56.0;
 const HEADER: f32 = 246.0;
 pub const CARD: f32 = 156.0;
@@ -53,7 +59,7 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let time = ui.input(|input| input.time);
     let top = Rect::from_min_size(full.min, vec2(full.width(), TOP));
     let player = Rect::from_min_max(pos2(full.left(), full.bottom() - PLAYER), full.max);
-    backdrop(app, ui, ground, time);
+    backdrop(app, ui, ground);
     let middle = Rect::from_min_max(pos2(full.left() + GAP, top.bottom()), pos2(full.right() - GAP, player.top()));
 
     keys(app, ui, &mut out);
@@ -69,18 +75,36 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     let left = left.translate(vec2(-(LIBRARY + 2.0 * GAP) * immersed, 0.0));
     if immersed < 0.99 {
         top_bar(app, ui, top.translate(vec2(0.0, -TOP * immersed)), &mut out);
-        library(app, ui, left, &mut out);
     }
-    let show_panel = app.panel && full.width() > 980.0 && !singing;
-    let wide = ui.ctx().animate_bool_with_time(Id::unique("panel"), show_panel, if app.reduced { 0.0 } else { 0.18 });
-    let right = middle.right() + GAP * immersed - (PANEL + GAP) * wide;
+    // Behind the DJ's stage nothing can be pressed, neither with the mouse nor with the keyboard.
+    let behind = &mut layer(ui, "behind the stage", 1.0);
+    if app.dj.swoosh.is_open() {
+        behind.disable();
+        // It looks the same while the stage comes and goes.
+        behind.set_opacity(1.0);
+    }
+    if immersed < 0.99 {
+        library(app, behind, left, &mut out);
+    }
+    app.is_narrow = full.width() < BROAD;
+    app.peek &= app.is_narrow;
+    let slide = if app.reduced { 0.0 } else { 0.18 };
+    let wide = ui.ctx().animate_bool_with_time(Id::unique("panel"), app.is_panel_open(), slide);
+    let edge = middle.right() + GAP * immersed;
+    let panel = pos2(edge + GAP - (PANEL + GAP) * wide, middle.top());
+    let panel = Rect::from_min_size(panel, vec2(PANEL, middle.height()));
     let above = middle.top() - TOP * immersed;
+    let right = if app.is_narrow { edge } else { panel.left() - GAP };
     let page = Rect::from_min_max(pos2((left.right() + GAP).max(full.left()), above), pos2(right, middle.bottom()));
-    main_panel(app, ui, page, time, &mut out);
-    browse::second_click(ui, page, &mut out);
+    // Below a panel that lies on it, nothing of the page is seen or can be pressed.
+    let seen = if wide > 0.01 { page.with_max_x(right.min(panel.left() + 14.0)) } else { page };
+    main_panel(app, behind, page, seen, time, &mut out);
+    browse::second_click(behind, seen, &mut out);
     if wide > 0.01 {
-        let rect = Rect::from_min_size(pos2(right + GAP, middle.top()), vec2(PANEL, middle.height()));
-        now_playing(app, ui, rect, time, &mut out);
+        if app.is_narrow {
+            lay_over(behind, panel);
+        }
+        now_playing(app, behind, panel, time, &mut out);
     }
     let button = pos2(player.right() - 304.0, player.center().y);
     let frame = app.dj.swoosh.frame(time);
@@ -90,8 +114,9 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
     player_bar(app, ui, player, button, &frame, &mut out);
     friends::draw(app, ui, pos2(full.right() - 16.0, top.bottom() + 2.0), &mut out);
-    toast(app, ui, player);
-    said(app, ui, player);
+    let taller = toast(app, ui, player);
+    said(app, ui, player.top() - taller, player);
+    chooser::draw(app, ui, &mut out);
     dialog::draw(app, ui, &mut out);
     dragged(app, ui);
     for action in &out {
@@ -102,21 +127,28 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         }
     }
     flight::draw(app, ui, queue_place(player));
+    show_focus(ui);
     if let Some(whirl) = whirl {
         whirl::draw(ui, full, whirl);
     }
 
-    if app.dj.swoosh.is_moving(time) || app.dj.speaking.is_some() {
+    if app.dj.swoosh.is_moving(time) {
         ui.ctx().request_repaint();
+    } else if frame.is_visible() && !app.reduced && (app.dj.is_heard() || app.dj.waiting) {
+        // Fast enough for the leaves and the words. Some screens would take four times as much.
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
     } else {
         // Scenery moves at half speed, and rests while another program is in front.
         let watched = ui.input(|input| input.focused) && !app.reduced;
         let scenery = matches!(app.view(), View::Home | View::Discover);
-        if watched && (app.playing || scenery) {
+        if watched && (app.is_busy() || scenery) {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         } else if app.playing {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
+    }
+    if out.iter().any(|action| matches!(action, Action::Open(_))) {
+        browse::page_opened(ui);
     }
     let origin = (button.x - full.left()) / full.width();
     for action in out {
@@ -125,8 +157,15 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// The ground of the panel where it lies on the page.
+fn lay_over(ui: &Ui, panel: Rect) {
+    ui.interact(panel, Id::unique("panel ground"), Sense::CLICK | Sense::DRAG);
+    ui.painter().add(ui.style().visuals.popup_shadow.as_shape(panel, 14));
+    ui.painter().rect_filled(panel, 14.0, t::PANEL);
+}
+
 fn keys(app: &mut App, ui: &Ui, out: &mut Actions) {
-    if app.dialog.is_some() {
+    if app.dialog.is_some() || app.chooser.is_some() {
         return;
     }
     if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
@@ -146,6 +185,9 @@ fn keys(app: &mut App, ui: &Ui, out: &mut Actions) {
     ];
     if pressed(Modifiers::COMMAND, Key::K) || pressed(Modifiers::COMMAND, Key::L) {
         app.focus_search = true;
+        if app.immersed {
+            out.push(Action::Immerse(false));
+        }
     }
     // The two buttons at the side of a mouse do the same as in a browser.
     let side = |button| ui.input(|input| input.pointer.button_pressed(button));
@@ -159,6 +201,9 @@ fn keys(app: &mut App, ui: &Ui, out: &mut Actions) {
         return;
     }
     out.extend(with_control.into_iter().filter(|(key, _)| pressed(Modifiers::COMMAND, *key)).map(|(_, action)| action));
+    if app.account == Account::Online && pressed(Modifiers::COMMAND, Key::N) {
+        out.push(Action::Ask(Dialog::create(Vec::new())));
+    }
     if pressed(Modifiers::NONE, Key::Space) {
         out.push(Action::PlayPause);
     }
@@ -173,13 +218,22 @@ fn keys(app: &mut App, ui: &Ui, out: &mut Actions) {
     if *app.view() == View::Lyrics && pressed(Modifiers::NONE, Key::F11) {
         out.push(Action::Immerse(!app.immersed));
     }
+    // Whoever types leaves the line with Escape first. By now it has lost the keyboard.
+    if LINES.iter().any(|id| ui.memory(|memory| memory.had_focus_last_frame(Id::unique(*id)))) {
+        return;
+    }
     // Escape closes what is on top, and only that.
     if app.party.is_open || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
-    let overlaid = matches!(app.view(), View::Settings | View::Lyrics);
+    let overlaid =
+        matches!(app.view(), View::Settings | View::Lyrics | View::Profile | View::Person(_) | View::Circle(..));
     if app.dj.swoosh.is_open() && pressed(Modifiers::NONE, Key::Escape) {
         out.push(Action::Dj);
+    } else if app.is_narrow && app.is_panel_open() && pressed(Modifiers::NONE, Key::Escape) {
+        out.push(Action::TogglePanel);
+    } else if app.quote.is_some() && *app.view() == View::Lyrics && pressed(Modifiers::NONE, Key::Escape) {
+        out.push(Action::Quote(None));
     } else if app.immersed && pressed(Modifiers::NONE, Key::Escape) {
         out.push(Action::Immerse(false));
     } else if overlaid && pressed(Modifiers::NONE, Key::Escape) {
@@ -217,9 +271,9 @@ pub fn tint(app: &App, ui: &Ui) -> Color32 {
 }
 
 /// Slow lights behind the panels, in the color of the music.
-fn backdrop(app: &App, ui: &Ui, full: Rect, time: f64) {
+fn backdrop(app: &App, ui: &Ui, full: Rect) {
     let tint = tint(app, ui);
-    let time = if app.reduced { 0.0 } else { time };
+    let time = if app.reduced { 0.0 } else { anim::clock(ui, Id::unique("lights"), 1.0) };
     let lights = [
         (0.12, 0.05, 0.55, 0.11, tint, 0.50),
         (0.90, 0.30, 0.50, 0.08, tint, 0.42),
@@ -236,10 +290,68 @@ fn backdrop(app: &App, ui: &Ui, full: Rect, time: f64) {
 pub fn press(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, label: &str, radius: f32) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    if response.has_focus() {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
-    }
+    focus(ui, &response, rect, radius);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Where the ring for the keyboard belongs.
+#[derive(Clone, Copy)]
+struct Focus {
+    layer: egui::LayerId,
+    clip: Rect,
+    opacity: f32,
+    rect: Rect,
+    radius: f32,
+}
+
+/// Whether the keyboard has just come to something, with Tab, an arrow or otherwise. With an
+/// arrow, egui has it there one frame before `gained_focus` could tell.
+pub fn arrived(ui: &Ui, response: &Response) -> bool {
+    if !response.has_focus() {
+        return false;
+    }
+    let id = Id::unique("had the keyboard");
+    let before = ui.data(|data| data.get_temp::<Id>(id));
+    ui.data_mut(|data| data.insert_temp(id, response.id));
+    response.gained_focus() || before != Some(response.id)
+}
+
+/// Shows it if the keyboard is on something, and brings that into view.
+pub fn focus(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
+    if !response.has_focus() {
+        return;
+    }
+    let p = ui.painter();
+    let ring = Focus { layer: p.layer_id(), clip: p.clip_rect(), opacity: p.opacity(), rect, radius };
+    ui.data_mut(|data| data.insert_temp(Id::unique("focus"), ring));
+    if arrived(ui, response) {
+        into_view(ui, rect);
+    }
+}
+
+/// Scrolls to something that is out of sight, until there is some room around it. That is
+/// also enough for the bar that stays at the top of a page.
+pub fn into_view(ui: &Ui, rect: Rect) {
+    if !ui.clip_rect().contains_rect(rect.shrink(1.0)) {
+        ui.scroll_to_rect(rect.expand2(vec2(0.0, 66.0)), None);
+    } else if ui.opacity() < 0.35 {
+        // The head of a page fades while it scrolls away. It comes back when the top does.
+        ui.scroll_to_rect(rect.with_min_y(rect.top() - 200.0), None);
+    }
+}
+
+/// Comes last, because many buttons have a ground of their own that would cover it. Copper
+/// can be seen on everything but copper, and there the dark line inside can be seen.
+fn show_focus(ui: &Ui) {
+    let id = Id::unique("focus");
+    let Some(focus) = ui.data(|data| data.get_temp::<Focus>(id)) else { return };
+    ui.data_mut(|data| data.remove::<Focus>(id));
+    let mut p = ui.painter().clone().with_layer_id(focus.layer);
+    p.set_clip_rect(focus.clip);
+    p.set_opacity(focus.opacity);
+    p.rect_stroke(focus.rect, focus.radius, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
+    let inner = (focus.radius - 2.0).max(0.0);
+    p.rect_stroke(focus.rect.shrink(2.0), inner, Stroke::new(2.0, t::WINDOW), StrokeKind::Inside);
 }
 
 pub fn icon_button(ui: &Ui, center: Pos2, size: f32, icon: Icon, label: &str, on: bool) -> bool {
@@ -264,6 +376,21 @@ pub fn icon_button(ui: &Ui, center: Pos2, size: f32, icon: Icon, label: &str, on
     let center = center + vec2(push, 0.0);
     t::turned(ui.painter(), icon, center, size * (down + hop), color, angle, tall);
     response.on_hover_text(label).clicked()
+}
+
+/// One that is only seen while the pointer is near, or the keyboard is on it. Returns whether
+/// it was pressed if it can be seen.
+pub fn shy_button(ui: &Ui, center: Pos2, size: f32, icon: Icon, label: &str, wanted: bool) -> Option<bool> {
+    let id = ui.scope_id().with(label);
+    if wanted || ui.memory(|memory| memory.has_focus(id)) {
+        return Some(icon_button(ui, center, size, icon, label, false));
+    }
+    let response = ui.interact(Rect::from_center_size(center, Vec2::splat(size + 18.0)), id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if response.has_focus() {
+        ui.ctx().request_repaint();
+    }
+    None
 }
 
 pub fn text_button(ui: &Ui, rect: Rect, label: &str, strong: bool, opacity: f32) -> bool {
@@ -300,13 +427,14 @@ pub fn shaped_cover(app: &App, ui: &Ui, rect: Rect, radius: f32, images: &[Image
     }
     let Some(url) = picture(images, rect.width() * ui.ctx().pixels_per_point()) else { return empty() };
     match app.covers.get(&url) {
-        Some(CoverState::Ready(texture, _, at)) => {
+        Some(CoverState::Ready(art, _, at)) => {
             let come = arrive(ui, *at, 0.0, app.reduced);
             if come < 1.0 {
                 empty();
             }
-            let size = texture.resolution_vec2();
-            let fitted = Rect::from_center_size(rect.center(), size * (rect.width() / size.max_elem()));
+            let scale = rect.width() / art.size().max_elem();
+            let texture = art.at(scale * ui.ctx().pixels_per_point());
+            let fitted = Rect::from_center_size(rect.center(), art.size() * scale);
             let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             let shape = egui::epaint::RectShape::filled(
                 fitted,
@@ -326,6 +454,9 @@ pub fn shaped_cover(app: &App, ui: &Ui, rect: Rect, radius: f32, images: &[Image
         }
     }
 }
+
+/// All lines to type in that Escape does not close.
+const LINES: [&str; 3] = ["search", "filter", "find somebody"];
 
 /// A line to type in.
 pub fn input_line(ui: &mut Ui, rect: Rect, id: &str, text: &mut String, hint: &str, icon: Icon) -> Response {
@@ -364,8 +495,15 @@ fn top_bar(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
             out.push(action);
         }
     }
-    let width = (rect.width() * 0.36).clamp(220.0, 460.0);
-    let place = Rect::from_min_size(pos2(rect.left() + 364.0, y - 19.0), vec2(width, 38.0));
+    let gear = match &app.account {
+        Account::Online | Account::Connecting | Account::Offline(_) => 74.0,
+        Account::SignedOut | Account::Failed(_) => 136.0,
+        Account::InBrowser => 224.0,
+    };
+    let gear = anim::glide(ui, Id::unique("gear"), gear, app.reduced);
+    let left = rect.left() + 364.0;
+    let width = (rect.width() * 0.36).clamp(220.0, 460.0).min(rect.right() - gear - 29.0 - left);
+    let place = Rect::from_min_size(pos2(left, y - 19.0), vec2(width, 38.0));
     let mut text = std::mem::take(&mut app.search);
     let hint = "Search songs and artists   (Ctrl+K)";
     let response = input_line(ui, place, "search", &mut text, hint, Icon::Search);
@@ -391,11 +529,6 @@ fn top_bar(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
         }
     }
     app.search = text;
-    let gear = match &app.account {
-        Account::Online => 74.0,
-        Account::SignedOut | Account::Failed(_) => 136.0,
-        Account::InBrowser | Account::Connecting => 224.0,
-    };
     let here = *app.view() == View::Settings;
     let label = if here { "Close settings (Ctrl+,)" } else { "Settings (Ctrl+,)" };
     if icon_button(ui, pos2(rect.right() - gear, y), 16.0, Icon::Tune, label, here) {
@@ -404,22 +537,15 @@ fn top_bar(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     if app.account == Account::Online {
         friends::button(app, ui, pos2(rect.right() - gear - 22.0, y), out);
     }
-    let (label, action) = match &app.account {
-        Account::SignedOut | Account::Failed(_) => ("Sign in", Some(Action::SignIn)),
-        Account::InBrowser => ("Waiting for the browser ...", None),
-        Account::Connecting => ("Connecting ...", None),
-        Account::Online => return account(app, ui, pos2(rect.right() - 34.0, y), out),
-    };
+    if app.is_signed_in() {
+        return profile::button(app, ui, pos2(rect.right() - 34.0, y), out);
+    }
     let place = Rect::from_min_size(pos2(rect.right() - 112.0, y - 17.0), vec2(96.0, 34.0));
-    match action {
-        Some(action) => {
-            if text_button(ui, place, label, matches!(action, Action::SignIn), 1.0) {
-                out.push(action);
-            }
-        }
-        None => {
-            line(ui.painter(), place.right_center(), Align2::RIGHT_CENTER, label, regular(13.0), t::SECOND, 200.0);
-        }
+    if app.account == Account::InBrowser {
+        let text = "Waiting for the browser ...";
+        line(ui.painter(), place.right_center(), Align2::RIGHT_CENTER, text, regular(13.0), t::SECOND, 200.0);
+    } else if text_button(ui, place, "Sign in", true, 1.0) {
+        out.push(Action::SignIn);
     }
 }
 
@@ -429,11 +555,12 @@ pub fn portrait(app: &App, ui: &Ui, rect: Rect, radius: u8, who: Option<(&str, &
         return; // Letters without a size are not possible.
     }
     let url = who.and_then(|(_, images)| picture(images, rect.width() * ui.ctx().pixels_per_point()));
-    if let Some(CoverState::Ready(texture, _, at)) = url.as_ref().and_then(|url| app.covers.get(url)) {
+    if let Some(CoverState::Ready(art, _, at)) = url.as_ref().and_then(|url| app.covers.get(url)) {
         let come = arrive(ui, *at, 0.0, app.reduced);
         // The middle of the picture, if it is not square.
-        let size = texture.resolution_vec2();
-        let part = Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(size.min_elem()) / size);
+        let shorter = art.size().min_elem();
+        let part = Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(shorter) / art.size());
+        let texture = art.at(rect.width() / shorter * ui.ctx().pixels_per_point());
         let color = Color32::WHITE.gamma_multiply(come);
         let shape = egui::epaint::RectShape::filled(rect, CornerRadius::same(radius), color);
         ui.painter().add(shape.with_texture(texture.id(), part));
@@ -461,42 +588,6 @@ pub fn portrait(app: &App, ui: &Ui, rect: Rect, radius: u8, who: Option<(&str, &
             t::icon(ui.painter(), Icon::Person, rect.center(), rect.height() * 0.46, t::SECOND);
         }
     }
-}
-
-fn account(app: &App, ui: &Ui, center: Pos2, out: &mut Actions) {
-    let rect = Rect::from_center_size(center, Vec2::splat(34.0));
-    let response = press(ui, rect, "account", "Account", 11.0);
-    let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), response.hovered());
-    ui.painter().rect_filled(rect.expand(2.5 * lit), 12.0, t::COPPER.gamma_multiply(lit));
-    let you = app.profile.as_ref().map(|profile| (&*profile.name, &*profile.images));
-    portrait(app, ui, rect, 10, you, out);
-    egui::Popup::menu(&response).show(|ui| {
-        let menu = Menu::begin(ui, 216.0);
-        if let Some(profile) = &app.profile {
-            let you = Some((&*profile.name, &*profile.images));
-            let (_, place) = ui.allocate_space(vec2(210.0, 60.0));
-            let art = Rect::from_center_size(place.left_center() + vec2(28.0, 0.0), Vec2::splat(44.0));
-            portrait(app, ui, art, 12, you, out);
-            let at = art.right_center() + vec2(12.0, 0.0);
-            let name =
-                line(ui.painter(), at - vec2(0.0, 9.0), Align2::LEFT_CENTER, &profile.name, bold(14.5), t::TEXT, 138.0);
-            ui.interact(name, ui.scope_id().with("name"), Sense::hover())
-                .widget_info(|| WidgetInfo::labeled(Role::Label, true, &profile.name));
-            let about = match profile.followers {
-                Some(1) => "1 follower".to_owned(),
-                Some(count) => format!("{} followers", grouped(count)),
-                None => "Spotify account".to_owned(),
-            };
-            line(ui.painter(), at + vec2(0.0, 11.0), Align2::LEFT_CENTER, &about, regular(12.5), t::SECOND, 138.0);
-            menu.gap(ui);
-        }
-        if menu.item(ui, Icon::Tune, "Settings") {
-            out.push(Action::Open(View::Settings));
-        }
-        if menu.danger(ui, Icon::Leave, "Sign out") {
-            out.push(Action::SignOut);
-        }
-    });
 }
 
 fn library(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
@@ -541,7 +632,7 @@ fn library(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     let place = Rect::from_min_size(last.left_bottom() + vec2(0.0, 10.0), vec2(wide - 42.0, 34.0));
     let plus = pos2(place.right() + 25.0, place.center().y);
     if app.account == Account::Online && icon_button(ui, plus, 14.0, Icon::Plus, "New playlist", false) {
-        out.push(Action::Ask(Dialog::Create { name: String::new(), songs: Vec::new() }));
+        out.push(Action::Ask(Dialog::create(Vec::new())));
     }
     let mut filter = std::mem::take(&mut app.filter);
     input_line(ui, place, "filter", &mut filter, "Filter playlists", Icon::Search);
@@ -552,7 +643,22 @@ fn library(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     let list = Rect::from_min_max(pos2(left, place.bottom() + 8.0), rect.max - vec2(8.0, 8.0));
     let mut inner = part(ui, list, "playlists");
     inner.spacing_mut().item_spacing = Vec2::ZERO;
-    if shown.is_empty() {
+    if app.is_filling() {
+        for i in 0..((list.height() / ROW) as usize).min(7) {
+            let at = list.min + vec2(8.0, 8.0 + ROW * i as f32);
+            anim::waiting(
+                inner.painter(),
+                Rect::from_min_size(at, Vec2::splat(40.0)),
+                6.0,
+                inner.input(|input| input.time),
+            );
+            let words = Rect::from_min_size(at + vec2(52.0, 6.0), vec2(96.0 + 22.0 * (i * 5 % 4) as f32, 11.0));
+            anim::waiting(inner.painter(), words, 5.0, inner.input(|input| input.time));
+            let below = words.translate(vec2(0.0, 18.0)).with_max_x(words.left() + 64.0);
+            anim::waiting(inner.painter(), below, 5.0, inner.input(|input| input.time));
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    } else if shown.is_empty() {
         let text = if app.account == Account::Online { "No playlists here" } else { "Your playlists appear here" };
         line(
             inner.painter(),
@@ -569,8 +675,9 @@ fn library(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     let is_changing = anim::reaction(ui, Id::unique("shelves"), false, rows.len() as u32) < 1.0;
     let area = egui::ScrollArea::vertical().auto_shrink(false).scroll_source(scrolling(app));
     area.show_rows(&mut inner, ROW, rows.len(), |ui, visible| {
-        for (i, row) in rows.iter().enumerate().skip(visible.start).take(visible.len()) {
-            let (_, place) = ui.allocate_space(vec2(ui.available_width(), ROW));
+        let (shown, first) = one_more(ui, visible, ROW);
+        for (i, row) in rows.iter().enumerate().skip(shown.start).take(shown.len()) {
+            let place = first.translate(vec2(0.0, ROW * i as f32));
             let id = match row {
                 Shelved::Folder { folder, .. } => Id::unique(("shelved", &folder.id)),
                 Shelved::List(playlist, _) => Id::unique(("shelved", playlist.uri)),
@@ -585,6 +692,13 @@ fn library(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
             }
         }
     });
+}
+
+/// The rows on screen and one above them, so that the keyboard can go on in both directions,
+/// and the place of the first row of all.
+fn one_more(ui: &Ui, visible: Range<usize>, tall: f32) -> (Range<usize>, Rect) {
+    let top = ui.max_rect().min - vec2(0.0, tall * visible.start as f32);
+    (visible.start.saturating_sub(1)..visible.end, Rect::from_min_size(top, vec2(ui.available_width(), tall)))
 }
 
 /// How far a row still is from its place in a list that is changing, and how much of it is
@@ -670,7 +784,8 @@ fn shelved_playlist(app: &App, ui: &Ui, row: Rect, playlist: &Playlist, depth: u
         }
         out.push(Action::Open(view));
     }
-    if playlist.editable && response.dnd_hover_payload::<Dragged>().is_some() {
+    // The pointer may be on the DJ's stage, in front of it.
+    if playlist.editable && ui.is_enabled() && response.dnd_hover_payload::<Dragged>().is_some() {
         ui.painter().rect_filled(row, 10.0, t::COPPER.gamma_multiply(0.22));
         ui.painter().rect_stroke(row, 10.0, Stroke::new(1.5, t::COPPER), StrokeKind::Inside);
         if let Some(dragged) = response.dnd_release_payload::<Dragged>() {
@@ -678,7 +793,7 @@ fn shelved_playlist(app: &App, ui: &Ui, row: Rect, playlist: &Playlist, depth: u
             out.push(Action::Change(Change::Add { playlist: playlist.uri, songs, twice: false }));
         }
     }
-    response.context_menu(|ui| playlist_menu(ui, playlist, out));
+    response.context_menu(|ui| playlist_menu(app, ui, playlist, out));
     cover(app, ui, art, &playlist.images, out);
     let near = ui.ctx().animate_bool_responsive(Id::unique(("near", playlist.uri)), ui.rect_contains_pointer(row));
     let x = art.right() + 12.0 + 3.0 * near;
@@ -686,7 +801,16 @@ fn shelved_playlist(app: &App, ui: &Ui, row: Rect, playlist: &Playlist, depth: u
     let (above, below) = (pos2(x, row.center().y - 9.0), pos2(x, row.center().y + 10.0));
     line(ui.painter(), above, Align2::LEFT_CENTER, &playlist.name, regular(14.5), t::TEXT, width);
     let about = songs(playlist.total as usize);
-    line(ui.painter(), below, Align2::LEFT_CENTER, &about, regular(12.5), t::MUTED, width);
+    let private = ui.ctx().animate_bool_responsive(
+        Id::unique(("private", playlist.uri)),
+        app.audience(playlist) == Some(Audience::Private),
+    );
+    if private > 0.01 {
+        let at = below + vec2(4.5, -0.5);
+        t::icon(ui.painter(), Icon::Lock, at, 11.0 * private, t::MUTED);
+    }
+    let below = below + vec2(16.0 * private, 0.0);
+    line(ui.painter(), below, Align2::LEFT_CENTER, &about, regular(12.5), t::MUTED, width - 16.0 * private);
 }
 
 /// The page behind the DJ stage must not move under the wheel.
@@ -704,27 +828,47 @@ fn entry(ui: &Ui, rect: Rect, label: &str, chosen: bool) -> Response {
     response
 }
 
-fn main_panel(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions) {
+/// How far Page Up and Page Down leaf through the page that is open.
+pub fn leafed(app: &App, ui: &Ui, rect: Rect) -> f32 {
+    if app.dialog.is_some() || app.chooser.is_some() || !ui.is_enabled() || egui::Popup::is_any_open(ui.ctx()) {
+        return 0.0;
+    }
+    let pressed = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+    let way = f32::from(u8::from(pressed(Key::PageUp))) - f32::from(u8::from(pressed(Key::PageDown)));
+    way * (rect.height() - 90.0)
+}
+
+/// `seen` is the part of the page that nothing lies on.
+fn main_panel(app: &App, ui: &mut Ui, rect: Rect, seen: Rect, time: f64, out: &mut Actions) {
     if *app.view() != View::Lyrics {
-        ui.painter().rect_filled(rect, 14.0, GLASS);
+        ui.painter().with_clip_rect(seen).rect_filled(rect, 14.0, GLASS);
+    }
+    if *app.view() != View::Lyrics {
+        let leafed = leafed(app, ui, rect);
+        if leafed != 0.0 {
+            ui.scroll_with_delta(vec2(0.0, leafed));
+        }
     }
     let come = arrive(ui, app.view_at, 0.0, app.reduced);
     // A new page glides in from the side it was opened from.
     let place = rect.translate(vec2(36.0 * app.view_from * (1.0 - come), 0.0));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(place).id_salt("main"));
-    ui.set_clip_rect(rect);
+    ui.set_clip_rect(seen);
     ui.multiply_opacity(come);
     let rises = matches!(app.view(), View::Lyrics | View::Settings);
     let place = if rises { rect.translate(vec2(0.0, 90.0 * (1.0 - come))) } else { place };
     match (&app.account, app.view()) {
         (_, View::Settings) => settings::page(app, &mut ui, place, out),
         (_, View::Lyrics) => lyrics::page(app, &mut ui, place, time, out),
-        (Account::SignedOut | Account::InBrowser | Account::Failed(_), _) if app.playlists.is_empty() => {
+        (account, _) if app.playlists.is_empty() && !matches!(account, Account::Online) && !app.is_filling() => {
             welcome(app, &ui, rect, out);
         }
-        (_, View::Home) => browse::home(app, &mut ui, place, time, out),
+        (_, View::Home) => browse::home(app, &mut ui, place, out),
         (_, View::Albums) => browse::albums(app, &mut ui, place, out),
         (_, View::Stats) => statistics::page(app, &mut ui, place, out),
+        (_, View::Profile) => profile::page(app, &mut ui, place, &None, out),
+        (_, View::Person(account)) => profile::page(app, &mut ui, place, &Some(account.clone()), out),
+        (_, View::Circle(whose, side)) => circle::page(app, &mut ui, place, whose, *side, out),
         (_, View::Discover) => browse::discover(app, &mut ui, place, time, out),
         (_, View::Page(source)) => page(app, &mut ui, place, source, time, out),
     }
@@ -741,18 +885,26 @@ fn welcome(app: &App, ui: &Ui, rect: Rect, out: &mut Actions) {
     let float = if app.reduced { 0.0 } else { (ui.input(|input| input.time) * 1.1).sin() as f32 * 6.0 };
     anim::glow(p, c - vec2(0.0, 90.0), 210.0, t::COPPER.gamma_multiply(0.35));
     t::mark(p, c - vec2(0.0, 90.0 + float), 110.0, None);
-    line(p, c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "Welcome to Rustle", bold(30.0), t::TEXT, rect.width() - 40.0);
-    let text = match &app.account {
-        Account::Failed(reason) => reason,
-        Account::InBrowser => "Finish signing in in your browser, then come back here.",
-        _ => "Sign in with your Spotify Premium account to see your library.",
+    let title = if app.is_signed_in() { "No connection to Spotify" } else { "Welcome to Rustle" };
+    line(p, c + vec2(0.0, 10.0), Align2::CENTER_CENTER, title, bold(30.0), t::TEXT, rect.width() - 40.0);
+    let (text, button) = match &app.account {
+        Account::Failed(reason) => (&**reason, Some(("Sign in in the browser", Action::SignIn))),
+        Account::InBrowser => ("Finish signing in in your browser, then come back here.", None),
+        Account::Connecting | Account::Offline(_) => {
+            let text = "Your library appears here as soon as Spotify can be reached. Rustle keeps trying.";
+            (text, Some(("Try again now", Action::Reconnect)))
+        }
+        _ => {
+            let text = "Sign in with your Spotify Premium account to see your library.";
+            (text, Some(("Sign in in the browser", Action::SignIn)))
+        }
     };
     line(p, c + vec2(0.0, 46.0), Align2::CENTER_CENTER, text, regular(15.0), t::SECOND, rect.width() - 40.0);
-    if app.account != Account::InBrowser {
-        let button = Rect::from_center_size(c + vec2(0.0, 98.0), vec2(200.0, 44.0));
-        if text_button(ui, button, "Sign in in the browser", true, 1.0) {
-            out.push(Action::SignIn);
-        }
+    let place = Rect::from_center_size(c + vec2(0.0, 98.0), vec2(200.0, 44.0));
+    match button {
+        Some(_) if app.account == Account::Connecting => anim::orbit(ui, place.center(), 14.0, t::COPPER),
+        Some((label, action)) if text_button(ui, place, label, true, 1.0) => out.push(action),
+        _ => {}
     }
     let note = "Rustle never sees your password. It is an independent app and not made by Spotify.";
     line(p, c + vec2(0.0, 150.0), Align2::CENTER_CENTER, note, regular(12.5), t::MUTED, rect.width() - 40.0);
@@ -772,8 +924,10 @@ fn page(app: &App, ui: &mut Ui, rect: Rect, source: &Source, time: f64, out: &mu
         let origin = ui.max_rect().min;
         let scrolled = if app.reduced { 0.0 } else { view.top().max(0.0) };
         header(app, ui, Rect::from_min_size(origin, vec2(rect.width(), HEADER)), scrolled, source, page, out);
-        let first = ((view.top() - HEADER) / ROW).max(0.0) as usize;
-        let last = (((view.bottom() - HEADER) / ROW).ceil().max(0.0) as usize).min(page.tracks.len());
+        // One more above and below, so that the keyboard can go on in both directions.
+        let first = (((view.top() - HEADER) / ROW).max(0.0) as usize).saturating_sub(1);
+        let last = (((view.bottom() - HEADER) / ROW).ceil().max(0.0) as usize + 1).min(page.tracks.len());
+        let below_bar = rect.with_min_y(rect.top() + BAR * stuck(ui, source, page, view.top()));
         let since = page.since.map_or(app.view_at, |at| at.max(app.view_at));
         let columns_of = Columns::new(source, rect.width() - 32.0);
         if !page.tracks.is_empty() {
@@ -791,10 +945,23 @@ fn page(app: &App, ui: &mut Ui, rect: Rect, source: &Source, time: f64, out: &mu
             let at = origin + vec2(16.0, HEADER + i as f32 * ROW + shift + 18.0 * (1.0 - come));
             let place = Rect::from_min_size(at, vec2(rect.width() - 32.0, ROW));
             let ui = &mut layer(ui, ("song", i), come * shown);
+            ui.shrink_clip_rect(below_bar);
             row(app, ui, place, &columns_of, source, i, &page.tracks[i], time, out);
         }
         reorder(app, ui, rect, origin.y + HEADER, source, page, out);
         let mut y = HEADER + songs;
+        if let Some(reason) = page.failed.as_deref().filter(|_| !page.tracks.is_empty()) {
+            let at = origin + vec2(28.0, y + 34.0);
+            let again = Rect::from_center_size(pos2(origin.x + rect.width() - 80.0, at.y), vec2(104.0, 34.0));
+            let is_artist = matches!(source, Source::Item(uri) if uri.kind() == Kind::Artist);
+            let missing = if is_artist { "Some albums or artists are missing." } else { "Some songs are missing." };
+            let (text, room) = (format!("{missing} {reason}"), again.left() - at.x - 16.0);
+            t::lines(ui.painter(), at, Align2::LEFT_CENTER, &text, regular(14.0), t::SECOND, room);
+            if text_button(ui, again, "Try again", false, 1.0) {
+                out.push(Action::Retry(source.clone()));
+            }
+            y += 64.0;
+        }
         let wide = (rect.width() - 32.0) / columns as f32;
         for (title, cards) in shelves.iter().filter(|(_, cards)| !cards.is_empty()) {
             let at = origin + vec2(28.0, y + 34.0);
@@ -825,8 +992,9 @@ fn page(app: &App, ui: &mut Ui, rect: Rect, source: &Source, time: f64, out: &mu
                 (None, _, Source::Search(_)) => "Nothing found. Try fewer or other words.",
                 (None, ..) => "There are no songs here yet.",
             };
-            line(ui.painter(), at, Align2::CENTER_CENTER, text, regular(15.0), t::SECOND, rect.width() - 60.0);
-            let again = Rect::from_center_size(at + vec2(0.0, 44.0), vec2(120.0, 38.0));
+            let room = rect.width() - 60.0;
+            let about = t::lines(ui.painter(), at, Align2::CENTER_CENTER, text, regular(15.0), t::SECOND, room);
+            let again = Rect::from_center_size(pos2(at.x, about.bottom() + 34.0), vec2(120.0, 38.0));
             if page.failed.is_some() && text_button(ui, again, "Try again", false, 1.0) {
                 out.push(Action::Retry(source.clone()));
             }
@@ -845,7 +1013,11 @@ fn reorder(app: &App, ui: &Ui, rect: Rect, top: f32, source: &Source, page: &Pag
     let Source::Item(list) = source else { return };
     let Some(dragged) = egui::DragAndDrop::payload::<Dragged>(ui.ctx()) else { return };
     let editable = app.playlist(*list).is_some_and(|playlist| playlist.editable);
-    let Some(at) = ui.input(|input| input.pointer.latest_pos()).filter(|at| rect.contains(*at)) else { return };
+    let Some(at) = ui.input(|input| input.pointer.latest_pos()) else { return };
+    // Not on a panel that lies on the page.
+    if !rect.contains(at) || !ui.clip_rect().contains(at) {
+        return;
+    }
     let Some((home, from)) = &dragged.from else { return };
     let from = *from;
     if !editable || home != source || page.tracks.get(from).is_none_or(|t| t.uri != dragged.track.uri) {
@@ -895,18 +1067,26 @@ fn dragged(app: &App, ui: &Ui) {
     p.galley(pos2(art.right() + 10.0, rect.top() + (38.0 - galley.size().y) / 2.0), galley, t::ON_COPPER);
 }
 
+/// Height of the bar that stays at the top of a page.
+const BAR: f32 = 58.0;
+
+/// How far that bar has come in.
+fn stuck(ui: &Ui, source: &Source, page: &Page, scrolled: f32) -> f32 {
+    let is_wanted = scrolled > HEADER - 60.0 && !page.tracks.is_empty();
+    ui.ctx().animate_bool_responsive(Id::unique("stick").with(source), is_wanted)
+}
+
 /// A slim bar with the title that glides in once the large header has scrolled away.
 fn stick(app: &App, ui: &mut Ui, rect: Rect, scrolled: f32, source: &Source, page: &Page, out: &mut Actions) {
-    let id = Id::unique("stick").with(source);
-    let shown = ui.ctx().animate_bool_responsive(id, scrolled > HEADER - 60.0 && !page.tracks.is_empty());
+    let shown = stuck(ui, source, page, scrolled);
     if shown < 0.01 {
         return;
     }
     let ui = &mut layer(ui, "stick", shown);
-    let bar = Rect::from_min_size(rect.min - vec2(0.0, 58.0 * (1.0 - shown)), vec2(rect.width(), 58.0));
+    let bar = Rect::from_min_size(rect.min - vec2(0.0, BAR * (1.0 - shown)), vec2(rect.width(), BAR));
     let ground = t::mix(t::PANEL, page_tint(app, ui, page), 0.45);
     ui.painter().rect_filled(bar, CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }, ground);
-    ui.interact(bar, ui.scope_id().with("bar"), Sense::click());
+    ui.interact(bar, ui.scope_id().with("bar"), Sense::CLICK);
     let rect = Rect::from_center_size(bar.left_center() + vec2(40.0, 0.0), Vec2::splat(36.0));
     let response = press(ui, rect, "play", "Play this page", 11.0);
     let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), response.hovered());
@@ -931,7 +1111,7 @@ fn header(app: &App, ui: &mut Ui, rect: Rect, scrolled: f32, source: &Source, pa
     if !ui.is_rect_visible(rect) {
         return;
     }
-    anim::shade(ui.painter(), rect, 14.0, t::mix(page_tint(app, ui, page), t::PANEL, 0.25));
+    anim::shade(ui.painter(), rect, 14.0, t::behind_words(t::mix(page_tint(app, ui, page), t::PANEL, 0.25)));
     // Stays behind a little and fades while the songs move over it.
     let rect = rect.translate(vec2(0.0, 0.28 * scrolled));
     let ui = &layer(ui, "head", 1.0 - (scrolled - 20.0).max(0.0) / 170.0);
@@ -983,13 +1163,17 @@ fn header(app: &App, ui: &mut Ui, rect: Rect, scrolled: f32, source: &Source, pa
         Source::Item(uri) => match uri.kind() {
             rustle_core::Kind::Album => "Album",
             rustle_core::Kind::Artist => "Artist",
-            rustle_core::Kind::Playlist => "Playlist",
+            rustle_core::Kind::Playlist => match app.playlist(*uri).and_then(|playlist| app.audience(playlist)) {
+                Some(Audience::Private) => "Private playlist",
+                Some(Audience::Public | Audience::Profile) => "Public playlist",
+                None => "Playlist",
+            },
             _ => "Song",
         },
     };
     let p = ui.painter();
     let reach = page.reach.unwrap_or_default();
-    let facts: Vec<String> = [
+    let mut facts: Vec<String> = [
         reach.monthly.map(|count| format!("{} monthly listeners", grouped(count))),
         reach.followers.map(|count| format!("{} followers", grouped(count))),
         reach.rank.map(|rank| format!("number {} in the world", grouped(rank))),
@@ -997,51 +1181,79 @@ fn header(app: &App, ui: &mut Ui, rect: Rect, scrolled: f32, source: &Source, pa
     .into_iter()
     .flatten()
     .collect();
+    // Whatever has no room any more is left out, instead of being cut off.
+    let is_wide = |facts: &[String]| {
+        p.layout_no_wrap(facts.join("  ·  "), regular(13.5), t::SECOND).size().x > width && facts.len() > 1
+    };
+    while is_wide(&facts) {
+        facts.pop();
+    }
     let subtitle = if facts.is_empty() { page.head.subtitle.clone() } else { facts.join("  ·  ") };
     let size = if title.chars().count() > 24 { 28.0 } else { 38.0 };
-    // Without a second line the others share its room, instead of leaving a hole.
-    let is_short = subtitle.is_empty() && !matches!(source, Source::Search(_));
-    let [first, second, last] = if is_short { [20.0, 55.0, 92.0] } else { [12.0, 46.0, 100.0] };
+    let [first, second, last] = match source {
+        // The artists that were found stand between the title and the last line.
+        Source::Search(_) => [5.0, 35.0, 102.0],
+        // Without a second line the others share its room, instead of leaving a hole.
+        _ if subtitle.is_empty() => [20.0, 55.0, 92.0],
+        _ => [12.0, 46.0, 100.0],
+    };
     line(p, pos2(x, art.top() + first), Align2::LEFT_CENTER, kind, bold(13.0), t::SECOND, width);
     line(p, pos2(x, art.top() + second), Align2::LEFT_CENTER, title, bold(size), t::TEXT, width);
     let length: Length = page.tracks.iter().map(|track| track.length).sum();
     let mut about = format!("{}, {}", songs(page.head.total.max(page.tracks.len())), length.rough());
     if page.complete && page.tracks.is_empty() {
-        about = "No songs yet".into();
-    } else if !page.complete && !page.tracks.is_empty() {
+        about = if matches!(source, Source::Search(_)) { String::new() } else { "No songs yet".into() };
+    } else if !page.complete && page.failed.is_none() && !page.tracks.is_empty() {
         about.push_str(" so far");
+    } else if page.tracks.is_empty() {
+        // Nobody knows yet.
+        about = if page.head.total > 0 { songs(page.head.total) } else { String::new() };
     }
     if matches!(source, Source::Search(_)) {
-        artists_found(ui, pos2(x, art.top() + 80.0), width, page, out);
+        artists_found(app, ui, pos2(x, art.top() + 76.0), width, page, out);
     } else {
         line(p, pos2(x, art.top() + 80.0), Align2::LEFT_CENTER, &subtitle, regular(13.5), t::SECOND, width);
     }
     line(p, pos2(x, art.top() + last), Align2::LEFT_CENTER, &about, regular(13.0), t::MUTED, width);
     let y = art.bottom() - 20.0;
+    // An artist has the most buttons. Next to a small window's cover they have to move together.
+    let is_artist = matches!(source, Source::Item(uri) if uri.kind() == Kind::Artist);
+    let is_tight = is_artist && rect.right() - x < 470.0;
     let mut x = x;
     if !page.tracks.is_empty() {
-        let button = Rect::from_min_size(pos2(x, y - 20.0), vec2(108.0, 40.0));
+        let button = Rect::from_min_size(pos2(x, y - 20.0), vec2(if is_tight { 96.0 } else { 108.0 }, 40.0));
         if text_button(ui, button, "Play all", true, 1.0) {
             out.push(Action::PlayPage(source.clone(), if app.queue.shuffle { None } else { Some(0) }));
         }
-        if icon_button(ui, pos2(x + 140.0, y), 18.0, Icon::Shuffle, "Shuffle songs", app.queue.shuffle) {
+        let shuffle = pos2(button.right() + if is_tight { 24.0 } else { 32.0 }, y);
+        if icon_button(ui, shuffle, 18.0, Icon::Shuffle, "Shuffle songs", app.queue.shuffle) {
             out.push(Action::Shuffle);
         }
-        x += 180.0;
+        x = shuffle.x + 40.0;
     } else {
         // The first sign begins exactly below the text.
         x += 7.0;
     }
     let Source::Item(uri) = source else { return };
-    if uri.kind() == Kind::Artist && !page.tracks.is_empty() {
+    if is_artist && !page.tracks.is_empty() {
         let more = Rect::from_min_size(pos2(x - 10.0, y - 20.0), vec2(108.0, 40.0));
-        if text_button(ui, more, "All songs", false, 1.0) {
+        let is_wanted = match is_tight {
+            true => icon_button(ui, pos2(x - 2.0, y), 18.0, Icon::Disc, "All songs", false),
+            false => text_button(ui, more, "All songs", false, 1.0),
+        };
+        if is_wanted {
             out.push(Action::Open(View::Page(Source::Songs(*uri))));
         }
-        x += 126.0;
+        x += if is_tight { 22.0 } else { 108.0 };
     }
     if page.head.title.is_empty() {
         return;
+    }
+    if is_artist {
+        let follow = Rect::from_min_size(pos2(x, y - 20.0), vec2(if is_tight { 112.0 } else { 126.0 }, 40.0));
+        let someone = star(*uri, page.head.title.as_str().into(), page.head.images.clone());
+        follow_button(app, ui, follow, &someone, out);
+        x = follow.right() + if is_tight { 20.0 } else { 24.0 };
     }
     if let Some(album) = page.tracks.first().map(|track| &track.album).filter(|album| album.uri == Some(*uri)) {
         let name = format!("album {}", album.name);
@@ -1065,19 +1277,58 @@ fn header(app: &App, ui: &mut Ui, rect: Rect, scrolled: f32, source: &Source, pa
         t::icon(ui.painter(), icon, rect.center(), 18.0, t::mix(t::SECOND, t::TEXT, lit));
         response
     };
+    if let Some(playlist) = mine.filter(|playlist| playlist.owned) {
+        let icon = match app.audience(playlist) {
+            Some(Audience::Private) => Icon::Lock,
+            _ => Icon::Globe,
+        };
+        let seen = menu(icon, "Who can see it", x + 2.0);
+        egui::Popup::menu(&seen).show(|ui| audience_menu(app, ui, playlist, out));
+        if app.is_showing(playlist.uri) {
+            anim::orbit(ui, pos2(x + 2.0, y), 16.0, t::COPPER);
+        }
+        seen.on_hover_text(match app.audience(playlist) {
+            Some(Audience::Private) => "Private: only you, and people you invited in Spotify",
+            Some(Audience::Public) => "Public: everyone who has the link",
+            Some(Audience::Profile) => "Public, and on your profile",
+            None => "Who can see it",
+        });
+        x += 40.0;
+    }
     let shared = menu(Icon::Share, "Share", x + 2.0);
     egui::Popup::menu(&shared).show(|ui| {
         let menu = Menu::begin(ui, 210.0);
-        share(&menu, ui, *uri, &page.head.title, out);
+        share(app, &menu, ui, *uri, &page.head.title, out);
     });
     if let Some(playlist) = mine {
         let more = menu(Icon::More, "More for this playlist", x + 42.0);
-        egui::Popup::menu(&more).show(|ui| playlist_menu(ui, playlist, out));
+        egui::Popup::menu(&more).show(|ui| playlist_menu(app, ui, playlist, out));
+    }
+}
+
+/// Lets the listener choose who can see one of their playlists.
+fn audience_menu(app: &App, ui: &mut Ui, playlist: &Playlist, out: &mut Actions) {
+    const CHOICES: [(Audience, Icon, &str, &str); 3] = [
+        (Audience::Private, Icon::Lock, "Private", "Only you, and people you invited in Spotify"),
+        (Audience::Public, Icon::Globe, "Public", "Everyone who has the link"),
+        (Audience::Profile, Icon::Person, "Public, on your profile", "Everyone, and it stands on your profile"),
+    ];
+    let menu = Menu::begin(ui, 344.0);
+    let now = app.audience(playlist);
+    if app.is_audience_due(playlist.uri) {
+        out.push(Action::NeedAudience(playlist.uri));
+    }
+    for (to, icon, name, about) in CHOICES {
+        let is_now = now == Some(to);
+        // One change at a time, or nobody knows how it ends.
+        if menu.option(ui, icon, name, about, is_now) && !is_now && !app.is_showing(playlist.uri) {
+            out.push(Action::Change(Change::Show { playlist: playlist.uri, to }));
+        }
     }
 }
 
 /// The artists behind the songs that were found, to jump to.
-fn artists_found(ui: &Ui, at: Pos2, width: f32, page: &Page, out: &mut Actions) {
+fn artists_found(app: &App, ui: &Ui, at: Pos2, width: f32, page: &Page, out: &mut Actions) {
     let mut seen = Vec::new();
     let mut x = at.x;
     for artist in page.tracks.iter().filter_map(|track| track.artists.first()) {
@@ -1095,6 +1346,8 @@ fn artists_found(ui: &Ui, at: Pos2, width: f32, page: &Page, out: &mut Actions) 
         if response.clicked() {
             out.push(Action::Open(View::Page(Source::Item(uri))));
         }
+        let card = Card::artist(&Artist { uri, name: artist.name.clone(), images: Arc::default() });
+        right_click(ui, &response, chip, |ui| card_menu(app, ui, &card, out));
         x = chip.right() + 6.0;
     }
 }
@@ -1125,9 +1378,7 @@ fn row(
     let ground = if current { 0.05 } else { 0.0 } + 0.045 * lit;
     p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 10.0, Color32::WHITE.gamma_multiply(ground));
     anim::light(ui, rect.shrink2(vec2(0.0, 1.0)), 10.0, 0.06 * lit);
-    if response.has_focus() {
-        p.rect_stroke(rect.shrink(1.0), 10.0, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
-    }
+    focus(ui, &response, rect.shrink(1.0), 10.0);
     let y = rect.center().y;
     let fade = if track.playable { 1.0 } else { 0.45 };
     let number = pos2(rect.left() + 26.0, y);
@@ -1143,7 +1394,9 @@ fn row(
     let x = art.right() + 14.0 + 3.0 * lit;
     let width = rect.left() + columns.title - x;
     let title = if current { t::COPPER } else { t::TEXT }.gamma_multiply(fade);
-    let name = line(p, pos2(x, y - 10.0), Align2::LEFT_CENTER, &track.name, regular(14.5), title, width - 34.0);
+    // Room for a sign, or at least a gap before the next column of words.
+    let beside = if track.explicit { 34.0 } else { columns.album.map_or(0.0, |_| 12.0) };
+    let name = line(p, pos2(x, y - 10.0), Align2::LEFT_CENTER, &track.name, regular(14.5), title, width - beside);
     if track.explicit {
         let mark = Rect::from_center_size(pos2(name.right() + 14.0, y - 9.0), Vec2::splat(14.0));
         p.rect_filled(mark, 3.0, t::ACTIVE);
@@ -1153,9 +1406,10 @@ fn row(
     if let Some(at) = columns.album {
         let width = columns.released.map_or(rect.width() - 100.0, |end| end - 88.0) - at;
         let at = pos2(rect.left() + at, y);
-        link(ui, "album", at, &track.album.name, regular(13.0), t::MUTED, width, track.album.uri, out);
+        link(ui, "album", at, &track.album.name, regular(13.0), t::MUTED, width, page_of(track.album.uri), out);
     }
-    let released = track.album.released.map(day);
+    let year = |date: ReleaseDate| date.year.to_string();
+    let released = track.album.released.map(|date| if columns.is_short { year(date) } else { day(date) });
     let plays = app.plays.get(&track.uri).map(|plays| grouped(*plays));
     for (end, text) in [(columns.released, released), (columns.plays, plays)] {
         if let Some(end) = end {
@@ -1262,16 +1516,19 @@ fn song_menu(app: &App, ui: &mut Ui, track: &Track, place: Option<(&Source, usiz
     if menu.item(ui, Icon::Radio, "More like this") {
         out.push(Action::Open(View::Page(Source::Radio(track.uri))));
     }
-    let artist = track.artists.first().and_then(|artist| artist.uri);
-    for (icon, name, uri) in [(Icon::Person, "Go to artist", artist), (Icon::Disc, "Go to album", track.album.uri)] {
-        if let Some(uri) = uri
-            && menu.item(ui, icon, name)
-        {
+    if let Some((artist, uri)) = track.artists.first().and_then(|artist| Some((artist, artist.uri?))) {
+        if menu.item(ui, Icon::Person, "Go to artist") {
             out.push(Action::Open(View::Page(Source::Item(uri))));
         }
+        follow_entry(app, &menu, ui, &star(uri, artist.name.clone(), Arc::default()), true, out);
+    }
+    if let Some(uri) = track.album.uri
+        && menu.item(ui, Icon::Disc, "Go to album")
+    {
+        out.push(Action::Open(View::Page(Source::Item(uri))));
     }
     menu.gap(ui);
-    share(&menu, ui, track.uri, &format!("{} by {artists}", track.name), out);
+    share(app, &menu, ui, track.uri, &format!("{} by {artists}", track.name), out);
     if let Some((source @ Source::Item(list), index)) = place
         && app.playlist(*list).is_some_and(|playlist| playlist.editable)
         && let Some(page) = app.pages.get(source)
@@ -1288,7 +1545,7 @@ fn song_menu(app: &App, ui: &mut Ui, track: &Track, place: Option<(&Source, usiz
 fn playlists_menu(app: &App, ui: &mut Ui, track: &Track, out: &mut Actions) {
     let menu = Menu::begin(ui, 236.0);
     if menu.item(ui, Icon::Plus, "New playlist ...") {
-        out.push(Action::Ask(Dialog::Create { name: String::new(), songs: vec![track.uri] }));
+        out.push(Action::Ask(Dialog::create(vec![track.uri])));
     }
     menu.gap(ui);
     egui::ScrollArea::vertical().max_height(333.0).show(ui, |ui| {
@@ -1306,22 +1563,74 @@ fn playlists_menu(app: &App, ui: &mut Ui, track: &Track, out: &mut Actions) {
     });
 }
 
-fn share(menu: &Menu, ui: &mut Ui, uri: Uri, name: &str, out: &mut Actions) {
+fn share(app: &App, menu: &Menu, ui: &mut Ui, uri: Uri, name: &str, out: &mut Actions) {
+    let is_private = app.playlist(uri).is_some_and(|playlist| app.audience(playlist) == Some(Audience::Private));
+    let said = |text| {
+        if is_private {
+            "Copied. The playlist is private, so only you can open the link, and people you invited in Spotify."
+        } else {
+            text
+        }
+    };
     if menu.item(ui, Icon::Link, "Copy link") {
-        out.push(Action::Copy(uri.web_url(), "Link copied"));
+        out.push(Action::Copy(uri.web_url(), said("Link copied")));
     }
     if menu.item(ui, Icon::Copy, "Copy name and link") {
-        out.push(Action::Copy(format!("{name}\n{}", uri.web_url()), "Name and link copied"));
+        out.push(Action::Copy(format!("{name}\n{}", uri.web_url()), said("Name and link copied")));
     }
 }
 
-fn playlist_menu(ui: &mut Ui, playlist: &Playlist, out: &mut Actions) {
+/// What can be done with a page without opening it.
+pub fn card_menu(app: &App, ui: &mut Ui, card: &Card, out: &mut Actions) {
+    if let Source::Item(uri) = card.source
+        && let Some(playlist) = app.playlist(uri)
+    {
+        return playlist_menu(app, ui, playlist, out);
+    }
+    let menu = Menu::begin(ui, 238.0);
+    if menu.item(ui, Icon::Play, "Play") {
+        out.push(Action::PlayAll(card.source.clone()));
+    }
+    if menu.item(ui, Icon::Forward, "Open the page") {
+        out.push(Action::Open(View::Page(card.source.clone())));
+    }
+    let Source::Item(uri) = card.source else { return };
+    match uri.kind() {
+        Kind::Artist => {
+            if menu.item(ui, Icon::Disc, "All songs") {
+                out.push(Action::Open(View::Page(Source::Songs(uri))));
+            }
+            follow_entry(app, &menu, ui, &star(uri, card.name.as_str().into(), card.images.clone()), false, out);
+        }
+        Kind::Album => {
+            let (icon, label) = match app.is_saved(uri) {
+                true => (Icon::Heart, "Remove from your albums"),
+                false => (Icon::HeartLine, "Add to your albums"),
+            };
+            if let Some(album) = app.album(uri)
+                && menu.item(ui, icon, label)
+            {
+                out.push(Action::Save(album));
+            }
+        }
+        Kind::Playlist if menu.item(ui, Icon::Plus, "Add to your library") => {
+            // Its page knows everything that the library shows about it.
+            out.push(Action::Open(View::Page(card.source.clone())));
+            out.push(Action::Change(Change::Keep { playlist: uri, keep: true }));
+        }
+        _ => {}
+    }
+    menu.gap(ui);
+    share(app, &menu, ui, uri, &card.name, out);
+}
+
+fn playlist_menu(app: &App, ui: &mut Ui, playlist: &Playlist, out: &mut Actions) {
     let menu = Menu::begin(ui, 216.0);
     let (uri, name) = (playlist.uri, playlist.name.to_string());
     if menu.item(ui, Icon::Play, "Play") {
         out.push(Action::PlayAll(Source::Item(uri)));
     }
-    share(&menu, ui, uri, &name, out);
+    share(app, &menu, ui, uri, &name, out);
     menu.gap(ui);
     if !playlist.owned {
         if menu.danger(ui, Icon::Bin, "Remove from your library") {
@@ -1329,6 +1638,8 @@ fn playlist_menu(ui: &mut Ui, playlist: &Playlist, out: &mut Actions) {
         }
         return;
     }
+    let icon = if app.audience(playlist) == Some(Audience::Private) { Icon::Lock } else { Icon::Globe };
+    menu.more(ui, icon, "Who can see it", |ui| audience_menu(app, ui, playlist, out));
     if menu.item(ui, Icon::Picture, "Change picture ...") {
         out.push(Action::Picture(uri));
     }
@@ -1364,7 +1675,7 @@ fn now_playing(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions)
     }
     let ui = &mut layer(ui, "song", 0.25 + 0.75 * come);
     let whole = Rect::from_min_max(art.left_top(), pos2(art.right(), art.bottom() + 34.0));
-    let song = ui.interact(whole, ui.scope_id().with("now"), Sense::click_and_drag());
+    let song = ui.interact(whole, ui.scope_id().with("now"), Sense::CLICK | Sense::DRAG);
     if song.drag_started() {
         song.dnd_set_drag_payload(Dragged { track: track.clone(), from: None });
     }
@@ -1382,7 +1693,7 @@ fn now_playing(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions)
         about = format!("{about}  ·  {} quality", app.quality);
     }
     let place = pos2(x, y + 45.0);
-    link(ui, "album", place, &about, regular(12.5), t::MUTED, width, track.album.uri, out);
+    link(ui, "album", place, &about, regular(12.5), t::MUTED, width, page_of(track.album.uri), out);
     let released = track.album.released.map(|date| format!("Released {}", day(date)));
     let plays = app.plays.get(&track.uri).map(|plays| format!("{} plays", grouped(*plays)));
     let facts: Vec<String> = released.into_iter().chain(plays).collect();
@@ -1452,10 +1763,21 @@ fn turn(app: &App, ui: &Ui, place: &str, track: &Track) -> (f32, Option<Arc<[Ima
     (anim::ease_out(part), before)
 }
 
+/// A song that is shown large can do what it can do in a list: it can be dragged, and has a
+/// menu. Whatever is drawn on it afterwards keeps its own clicks.
+pub fn handle(app: &App, ui: &Ui, id: &str, place: Rect, track: &Track, out: &mut Actions) {
+    let response = ui.interact(place, ui.scope_id().with(id), Sense::CLICK | Sense::DRAG);
+    if response.drag_started() {
+        response.dnd_set_drag_payload(Dragged { track: track.clone(), from: None });
+    }
+    right_click(ui, &response, place, |ui| song_menu(app, ui, track, None, out));
+}
+
 /// Opens a menu at the pointer after a right click anywhere in `rect`, also on the links
 /// and buttons in it, which would keep the click for themselves.
-fn right_click(ui: &Ui, response: &Response, rect: Rect, content: impl FnOnce(&mut Ui)) {
-    let clicked = ui.rect_contains_pointer(rect) && ui.input(|input| input.pointer.secondary_clicked());
+pub fn right_click(ui: &Ui, response: &Response, rect: Rect, content: impl FnOnce(&mut Ui)) {
+    let clicked =
+        ui.is_enabled() && ui.rect_contains_pointer(rect) && ui.input(|input| input.pointer.secondary_clicked());
     let open = clicked.then_some(egui::SetOpenCommand::Bool(true));
     egui::Popup::context_menu(response).open_memory(open).show(content);
 }
@@ -1480,9 +1802,10 @@ fn next_up(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) {
     let mut seen: HashMap<Uri, usize> = HashMap::new();
     let area = egui::ScrollArea::vertical().id_salt("next up").auto_shrink(false).scroll_source(scrolling(app));
     area.show_rows(&mut inner, NEXT, total, |ui, visible| {
+        let (visible, first) = one_more(ui, visible, NEXT);
         let songs = shared.chain(own.skip(hidden)).enumerate().skip(visible.start).take(visible.len());
         for (index, (place, uri, track)) in songs {
-            let (_, row) = ui.allocate_space(vec2(ui.available_width(), NEXT));
+            let row = first.translate(vec2(0.0, NEXT * index as f32));
             // Songs glide to their new places, so each one is known by what it is.
             let copy = seen.entry(uri).or_default();
             let id = Id::unique(("next", uri, *copy));
@@ -1541,9 +1864,7 @@ pub fn song_line(app: &App, ui: &Ui, row: Rect, track: &Track, song: SongLine<'_
     let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), over);
     ui.painter().rect_filled(row.shrink2(vec2(0.0, 1.0)), 9.0, Color32::WHITE.gamma_multiply(0.05 * lit));
     anim::light(ui, row.shrink2(vec2(0.0, 1.0)), 9.0, 0.07 * lit);
-    if response.has_focus() {
-        ui.painter().rect_stroke(row.shrink(1.0), 9.0, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
-    }
+    focus(ui, &response, row.shrink(1.0), 9.0);
     let art = Rect::from_center_size(pos2(row.left() + 26.0, row.center().y), Vec2::splat(36.0));
     cover(app, ui, art, &track.album.images, out);
     if lit > 0.01 {
@@ -1553,15 +1874,20 @@ pub fn song_line(app: &App, ui: &Ui, row: Rect, track: &Track, song: SongLine<'_
     let y = row.center().y;
     let busy = more(app, ui, pos2(row.right() - 18.0, y), track, None, over, out);
     let mut end = row.right() - if busy { 36.0 } else { 8.0 };
-    if let Some(index) = song.added.filter(|_| over) {
-        if icon_button(ui, pos2(end - 10.0, y), 10.0, Icon::Close, "Remove from queue", false) {
-            out.push(Action::RemoveAdded(index));
+    if let Some(index) = song.added {
+        match shy_button(ui, pos2(end - 10.0, y), 10.0, Icon::Close, "Remove from queue", over) {
+            Some(pressed) => {
+                if pressed {
+                    out.push(Action::RemoveAdded(index));
+                }
+                end -= 24.0;
+            }
+            None => {
+                // Shows that the listener put it here.
+                ui.painter().circle_filled(pos2(end - 6.0, y), 3.0, t::COPPER);
+                end -= 16.0;
+            }
         }
-        end -= 24.0;
-    } else if song.added.is_some() {
-        // Shows that the listener put it here.
-        ui.painter().circle_filled(pos2(end - 6.0, y), 3.0, t::COPPER);
-        end -= 16.0;
     }
     if let Some(note) = &song.note {
         let at = pos2(end - 4.0, y);
@@ -1583,7 +1909,7 @@ pub fn song_line(app: &App, ui: &Ui, row: Rect, track: &Track, song: SongLine<'_
 
 /// Text that leads to a page, underlined under the pointer.
 #[allow(clippy::too_many_arguments)]
-fn link(
+pub fn link(
     ui: &Ui,
     id: impl egui::AsIdSalt,
     at: Pos2,
@@ -1591,22 +1917,30 @@ fn link(
     font: egui::FontId,
     color: Color32,
     width: f32,
-    to: Option<Uri>,
+    to: Option<View>,
     out: &mut Actions,
 ) -> Rect {
     let place = line(ui.painter(), at, Align2::LEFT_CENTER, text, font.clone(), color, width);
-    let Some(uri) = to else { return place };
+    let Some(view) = to else { return place };
     let response = ui.interact(place.expand2(vec2(0.0, 2.0)), ui.scope_id().with(id), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Link, true, text));
+    if arrived(ui, &response) {
+        into_view(ui, place);
+    }
     if response.hovered() || response.has_focus() {
         let bright = t::mix(color, t::TEXT, 0.8);
         line(ui.painter(), at, Align2::LEFT_CENTER, text, font, bright, width);
         ui.painter().hline(place.x_range(), place.bottom() - 1.0, Stroke::new(1.0, bright));
     }
     if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        out.push(Action::Open(View::Page(Source::Item(uri))));
+        out.push(Action::Open(view));
     }
     place
+}
+
+/// The page of an album or an artist, if there is one.
+fn page_of(uri: Option<Uri>) -> Option<View> {
+    uri.map(|uri| View::Page(Source::Item(uri)))
 }
 
 /// The artists of a song, each one a link of its own.
@@ -1631,7 +1965,8 @@ pub fn names(
             x = line(ui.painter(), pos2(x, at.y), Align2::LEFT_CENTER, ", ", regular(size), color, left).right();
         }
         let place = pos2(x, at.y);
-        x = link(ui, (id, i), place, &artist.name, regular(size), color, at.x + width - x, artist.uri, out).right();
+        let to = page_of(artist.uri);
+        x = link(ui, (id, i), place, &artist.name, regular(size), color, at.x + width - x, to, out).right();
     }
 }
 
@@ -1670,6 +2005,8 @@ struct Columns {
     /// Right ends.
     released: Option<f32>,
     plays: Option<f32>,
+    /// There is only room for the year, because names come first.
+    is_short: bool,
 }
 
 impl Columns {
@@ -1680,13 +2017,16 @@ impl Columns {
             _ => false,
         };
         if counted {
+            let is_short = width <= 600.0;
             let released = (width > 460.0).then_some(width - 210.0);
-            return Self { title: width - 310.0, album: None, released, plays: Some(width - 104.0) };
+            let title = width - released.map_or(210.0, |_| if is_short { 270.0 } else { 310.0 });
+            return Self { title, album: None, released, plays: Some(width - 104.0), is_short };
         }
         if width <= 620.0 {
-            return Self { title: width - 90.0, album: None, released: None, plays: None };
+            return Self { title: width - 90.0, album: None, released: None, plays: None, is_short: false };
         }
-        Self { title: width * 0.47, album: Some(width * 0.47), released: Some(width - 104.0), plays: None }
+        let (album, released) = (Some(width * 0.47), Some(width - 104.0));
+        Self { title: width * 0.47, album, released, plays: None, is_short: false }
     }
 }
 
@@ -1758,8 +2098,15 @@ fn wavy_slider(ui: &Ui, rect: Rect, label: &str, value: f32, high: f32) -> Optio
     if lit > 0.0 {
         p.rect_filled(Rect::from_center_size(done.right_center(), Vec2::splat(13.0 * lit)), 4.0, t::TEXT);
     }
+    focus(ui, &response, rect.expand(5.0), 6.0);
     if response.has_focus() {
-        p.rect_stroke(rect.expand(5.0), 6.0, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
+        let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, filter));
+        let presses = |key| ui.input(|input| if input.modifiers.is_none() { input.num_presses(key) } else { 0 }) as f32;
+        let steps = presses(Key::ArrowRight) - presses(Key::ArrowLeft);
+        if steps != 0.0 {
+            return Some(((value + 0.05 * steps).clamp(0.0, 1.0), true));
+        }
     }
     Some((at?, response.drag_stopped() || response.clicked()))
 }
@@ -1787,13 +2134,13 @@ fn player_bar(app: &App, ui: &mut Ui, rect: Rect, dj: Pos2, frame: &SwooshFrame,
         let width = side - 128.0;
         song_heart(app, ui, at + vec2(width + 20.0, 0.0), 17.0, track, true, out);
         let whole = Rect::from_min_max(art.left_top(), pos2(at.x + width + 36.0, art.bottom()));
-        let song = ui.interact(art, ui.scope_id().with("now"), Sense::click_and_drag());
+        let song = ui.interact(art, ui.scope_id().with("now"), Sense::CLICK | Sense::DRAG);
         if song.drag_started() {
             song.dnd_set_drag_payload(Dragged { track: track.clone(), from: None });
         }
         right_click(ui, &song, whole, |ui| song_menu(app, ui, track, None, out));
         let (above, below) = (at - vec2(0.0, 10.0), at + vec2(0.0, 11.0));
-        link(ui, "title", above, &track.name, bold(14.5), t::TEXT, width, track.album.uri, out);
+        link(ui, "title", above, &track.name, bold(14.5), t::TEXT, width, page_of(track.album.uri), out);
         names(ui, "artist", below, &track.artists, 13.0, t::MUTED, width, out);
     }
 
@@ -1812,7 +2159,7 @@ fn player_bar(app: &App, ui: &mut Ui, rect: Rect, dj: Pos2, frame: &SwooshFrame,
             out.push(action);
         }
     }
-    let busy = app.playing || app.dj.speaking.is_some();
+    let busy = app.is_busy();
     let play = Rect::from_center_size(pos2(x, controls), Vec2::splat(42.0));
     let response = press(ui, play, "play", if busy { "Pause" } else { "Play" }, 12.0);
     let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), response.hovered());
@@ -1870,7 +2217,9 @@ fn player_bar(app: &App, ui: &mut Ui, rect: Rect, dj: Pos2, frame: &SwooshFrame,
     if icon_button(ui, pos2(rect.right() - 236.0, y), 17.0, Icon::Microphone, label, here) {
         out.push(Action::Toggle(View::Lyrics));
     }
-    if icon_button(ui, queue_place(rect), 17.0, Icon::Queue, "Now playing and queue", app.panel && !here) {
+    // Behind the DJ's stage nobody sees it.
+    let is_shown = app.is_panel_open() && !app.dj.swoosh.is_open();
+    if icon_button(ui, queue_place(rect), 17.0, Icon::Queue, "Now playing and queue", is_shown) {
         out.push(Action::TogglePanel);
     }
     let mute = Rect::from_center_size(pos2(rect.right() - 154.0, y), Vec2::splat(35.0));
@@ -1901,7 +2250,11 @@ fn dj_button(app: &App, ui: &Ui, center: Pos2, frame: &SwooshFrame, out: &mut Ac
     let response = press(ui, rect, "dj", if app.dj.swoosh.is_open() { "Close the DJ" } else { "DJ" }, 14.0);
     let lit = ui.ctx().animate_bool_with_time(response.id.with("lit"), response.hovered(), 0.12);
     let down = ui.ctx().animate_bool_with_time(response.id.with("down"), response.is_pointer_button_down_on(), 0.07);
-    let glow = (frame.glow() + 0.25 * lit).min(1.0);
+    // He may talk while the stage is closed.
+    let time = ui.input(|input| input.time);
+    let voice = ui.ctx().animate_bool_with_time(response.id.with("voice"), app.dj.is_heard(), 0.3);
+    let voice = voice * if app.reduced { 0.6 } else { 0.6 + 0.4 * (time * 5.0).sin() as f32 };
+    let glow = (frame.glow() + 0.25 * lit).max(voice).min(1.0);
     for ring in 1..=8 {
         let color = t::COPPER.gamma_multiply(0.09 * glow);
         ui.painter().rect_filled(rect.expand(ring as f32 * 2.6), 14.0 + ring as f32 * 2.6, color);
@@ -1963,22 +2316,7 @@ fn dj_stage(app: &App, ui: &mut Ui, stage: Rect, frame: &SwooshFrame, time: f64,
     }
     if app.dj.swoosh.is_open() {
         // Swallows clicks that would otherwise reach the page behind.
-        ui.interact(stage, ui.scope_id().with("floor"), Sense::click_and_drag());
-    }
-
-    let center = pos2(stage.center().x, stage.top() + stage.height() * 0.25);
-    let scale = (stage.height() / 640.0).clamp(0.6, 1.15);
-    for (i, (dx, dy, angle, length, colors)) in t::MARK.into_iter().enumerate() {
-        let pose = frame.mark_leaf(i);
-        // The leaves become the voice meter while the DJ is talking.
-        let voice = if app.dj.speaking.is_some() {
-            let wobble = (time * (9.0 + 2.3 * i as f64)).sin() * (time * 4.1 + i as f64).sin();
-            1.0 + 0.16 * wobble as f32
-        } else {
-            1.0
-        };
-        let at = pos2(center.x + dx * scale + pose.x * stage.width(), center.y + dy * scale - pose.y * stage.height());
-        t::leaf(ui.painter(), at, length * scale * pose.size * voice, pose.angle + angle, colors, pose.opacity * fade);
+        ui.interact(stage, ui.scope_id().with("floor"), Sense::CLICK | Sense::DRAG);
     }
 
     let item = |index: usize| {
@@ -1986,20 +2324,37 @@ fn dj_stage(app: &App, ui: &mut Ui, stage: Rect, frame: &SwooshFrame, time: f64,
         (item.opacity * fade, item.offset * 34.0)
     };
     let (shown, down) = item(0);
-    let y = center.y + 92.0 * scale + down;
-    let words = app.dj.line.clone();
-    let font = bold(if stage.width() > 900.0 { 24.0 } else { 19.0 });
-    let mut job =
-        egui::text::LayoutJob::simple(words, font, t::TEXT.gamma_multiply(shown), (stage.width() - 80.0).min(760.0));
-    job.halign = egui::Align::Center;
-    let galley = ui.painter().layout_job(job);
-    let mut y = y + galley.size().y;
-    ui.painter().galley(pos2(stage.center().x, y - galley.size().y), galley, t::TEXT);
-    y += 26.0;
+    let scale = (stage.height() / 640.0).clamp(0.6, 1.15);
+    let songs = app.on_stage();
+    let words = ui.painter().layout_job(dj_words(app, ui, stage.width(), shown));
+    // Many words push the mark up, but not out of the picture.
+    let below = 92.0 * scale + words.size().y + 26.0 + 48.0 * songs.len().min(5) as f32 + 76.0;
+    let y = (stage.height() * 0.25).min(stage.height() - below).max(94.0 * scale);
+    let y = ui.ctx().animate_value_with_time(ui.scope_id().with("mark"), y, if app.reduced { 0.0 } else { 0.35 });
+    let center = pos2(stage.center().x, stage.top() + y);
+    for (i, (dx, dy, angle, length, colors)) in t::MARK.into_iter().enumerate() {
+        let pose = frame.mark_leaf(i);
+        // The leaves become the voice meter while the DJ is talking.
+        let voice = if app.dj.is_heard() && !app.reduced {
+            let wobble = (time * (9.0 + 2.3 * i as f64)).sin() * (time * 4.1 + i as f64).sin();
+            1.0 + 0.16 * wobble as f32
+        } else if app.dj.waiting && !app.reduced {
+            1.0 + 0.07 * (time * 3.4 - i as f64 * 0.9).sin() as f32
+        } else {
+            1.0
+        };
+        let at = pos2(center.x + dx * scale + pose.x * stage.width(), center.y + dy * scale - pose.y * stage.height());
+        t::leaf(ui.painter(), at, length * scale * pose.size * voice, pose.angle + angle, colors, pose.opacity * fade);
+    }
 
-    let current = app.queue.current().filter(|_| app.dj.speaking.is_none()).map(|track| track.uri);
+    let mut y = center.y + 92.0 * scale + down;
+    let tall = words.size().y;
+    ui.painter().galley(pos2(stage.center().x, y), words, t::TEXT);
+    y += tall + 26.0;
+
+    let current = app.queue.current().filter(|_| !app.dj.is_talking()).map(|track| track.uri);
     let width = (stage.width() - 60.0).min(620.0);
-    for (i, (slot, track)) in app.dj.set.iter().enumerate() {
+    for (i, (track, about)) in songs.into_iter().enumerate() {
         let (shown, down) = item(i + 1);
         let row = Rect::from_min_size(pos2(stage.center().x - width / 2.0, y + down), vec2(width, 46.0));
         if row.bottom() > stage.bottom() - 76.0 {
@@ -2012,6 +2367,12 @@ fn dj_stage(app: &App, ui: &mut Ui, stage: Rect, frame: &SwooshFrame, time: f64,
         if shown > 0.5 {
             let art = Rect::from_min_size(row.min + vec2(6.0, 5.0), Vec2::splat(36.0));
             cover(app, ui, art, &track.album.images, out);
+        }
+        if app.dj.swoosh.is_open() {
+            let over = ui.rect_contains_pointer(row);
+            let lit = ui.ctx().animate_bool_responsive(ui.scope_id().with(("stage song", i)), over);
+            ui.painter().rect_filled(row, 10.0, Color32::WHITE.gamma_multiply(0.05 * lit * shown));
+            handle(app, ui, &format!("stage {i}"), row, track, out);
         }
         let at = row.left_center() + vec2(56.0, 0.0);
         let color = if playing { t::APRICOT } else { t::TEXT }.gamma_multiply(shown);
@@ -2027,7 +2388,7 @@ fn dj_stage(app: &App, ui: &mut Ui, stage: Rect, frame: &SwooshFrame, time: f64,
             width * 0.5,
         );
         let end = row.right_center() - vec2(12.0, 0.0);
-        line(ui.painter(), end, Align2::RIGHT_CENTER, slot.reason(), regular(12.5), quiet, width * 0.42);
+        line(ui.painter(), end, Align2::RIGHT_CENTER, about, regular(12.5), quiet, width * 0.42);
         y += 48.0;
     }
     let (shown, down) = item(6);
@@ -2040,51 +2401,118 @@ fn dj_stage(app: &App, ui: &mut Ui, stage: Rect, frame: &SwooshFrame, time: f64,
         if text_button(ui, button(81.0), "Close", false, shown) {
             out.push(Action::Dj);
         }
-        let note = "Chosen on this computer from your own library. Computer voice.";
+        let note = if app.dj.is_spotifys() {
+            "Songs, words and voice by Spotify's DJ"
+        } else if app.settings.own_dj || !app.on_stage().is_empty() {
+            "Chosen on this computer from your own library. Computer voice."
+        } else {
+            ""
+        };
         let at = pos2(stage.center().x, stage.bottom() - 12.0);
         line(ui.painter(), at, Align2::CENTER_CENTER, note, regular(11.5), t::SECOND.gamma_multiply(shown), 600.0);
     }
 }
 
+/// The width at which all lines of a text are about equally long. Otherwise a single word may
+/// be all that is left for the last one.
+fn balanced(ui: &Ui, text: &str, font: &FontId, widest: f32) -> f32 {
+    let rows = |width: f32| ui.painter().layout(text.to_owned(), font.clone(), t::TEXT, width).rows.len();
+    let most = rows(widest);
+    if most < 2 {
+        return widest;
+    }
+    let (mut narrow, mut wide) = (widest * 0.5, widest);
+    for _ in 0..6 {
+        let middle = (narrow + wide) / 2.0;
+        if rows(middle) > most { narrow = middle } else { wide = middle }
+    }
+    wide + 1.0
+}
+
+/// What the DJ says. Every word lights up when he comes to it.
+fn dj_words(app: &App, ui: &Ui, room: f32, opacity: f32) -> LayoutJob {
+    let (text, said) = (&*app.dj.line, if app.reduced { 1.0 } else { app.dj.said() });
+    // Sometimes he has a lot to say.
+    let size = match text.chars().count() {
+        ..=110 => 24.0,
+        111..=220 => 20.5,
+        _ => 17.5,
+    };
+    let font = bold(if room > 900.0 { size } else { size * 0.8 });
+    let mut job = LayoutJob { halign: egui::Align::Center, ..LayoutJob::default() };
+    job.wrap.max_width = balanced(ui, text, &font, (room - 80.0).min(760.0));
+    let (long, mut at) = (text.len() as f32, 0.0);
+    for word in text.split_inclusive(' ') {
+        // A bit early, because reading is faster than listening.
+        let lit = if said >= 1.0 { 1.0 } else { ((said * (long + 16.0) - at) / 14.0).clamp(0.0, 1.0) };
+        let color = t::mix(t::MUTED, t::TEXT, (lit * 8.0).round() / 8.0).gamma_multiply(opacity);
+        job.append(word, 0.0, TextFormat::simple(font.clone(), color));
+        at += word.len() as f32;
+    }
+    job
+}
+
+/// How far the notice above the player has come in.
+fn noticed(app: &App, ui: &Ui) -> f32 {
+    ui.ctx().animate_bool_responsive(Id::unique("toast"), app.notice.is_some())
+}
+
 /// A message that slides up from the player, and back down when it is no longer true.
-fn toast(app: &App, ui: &Ui, player: Rect) {
-    let (shown, words) = (Id::unique("toast"), Id::unique("toast text"));
+/// Returns how much taller it is than one with a single line.
+fn toast(app: &App, ui: &Ui, player: Rect) -> f32 {
+    let words = Id::unique("toast text");
     if let Some(notice) = &app.notice {
         ui.data_mut(|data| data.insert_temp(words, notice.to_string()));
     }
-    let come = ui.ctx().animate_bool_responsive(shown, app.notice.is_some());
-    let Some(text) = ui.data(|data| data.get_temp::<String>(words)).filter(|_| come > 0.01) else { return };
+    let come = noticed(app, ui);
+    let Some(text) = ui.data(|data| data.get_temp::<String>(words)).filter(|_| come > 0.01) else { return 0.0 };
     let mut p = ui.painter().clone();
     p.multiply_opacity(come);
-    let galley = p.layout_no_wrap(text, regular(14.0), t::TEXT);
+    let galley = p.layout(text, regular(14.0), t::TEXT, player.width() - 120.0);
     let size = galley.size() + vec2(48.0, 22.0);
-    let rect = Rect::from_center_size(pos2(player.center().x, player.top() - 30.0 + 40.0 * (1.0 - come)), size);
+    // More lines go up, away from the player.
+    let bottom = player.top() - 10.0 + 40.0 * (1.0 - come);
+    let rect = Rect::from_center_size(pos2(player.center().x, bottom - size.y / 2.0), size);
+    let taller = galley.size().y - galley.rows.first().map_or(0.0, |row| row.height());
     p.rect(rect, 10.0, t::RAISED, Stroke::new(1.0, t::ACTIVE), StrokeKind::Inside);
     p.circle_filled(rect.left_center() + vec2(18.0, 0.0), 4.0, t::DANGER);
     p.galley(rect.min + vec2(34.0, 11.0), galley, t::TEXT);
+    come * taller
 }
 
-/// A short confirmation that comes and goes by itself.
-fn said(app: &App, ui: &Ui, player: Rect) {
-    const STAY: f32 = 3.2;
+/// How many messages stand above the player and cover what is behind them.
+pub fn messages(app: &App) -> usize {
+    let is_said = app.said.as_ref().is_some_and(|(text, at)| at.elapsed().as_secs_f32() < stay(text));
+    usize::from(app.notice.is_some()) + usize::from(is_said)
+}
+
+/// The seconds that it takes to read a message. Long sentences need more time.
+fn stay(text: &str) -> f32 {
+    (text.len() as f32 / 15.0).clamp(3.2, 8.0)
+}
+
+/// A short confirmation that comes and goes by itself, above `floor`.
+fn said(app: &App, ui: &Ui, floor: f32, player: Rect) {
     let Some((text, at)) = &app.said else { return };
+    let stay = stay(text);
     let gone = at.elapsed().as_secs_f32();
-    if gone > STAY + 0.3 {
+    if gone > stay + 0.3 {
         return;
     }
-    let leave = 1.0 - ((gone - STAY) / 0.25).clamp(0.0, 1.0);
+    let leave = 1.0 - ((gone - stay) / 0.25).clamp(0.0, 1.0);
     let come = arrive(ui, *at, 0.0, app.reduced) * leave;
-    let left = if gone < STAY { STAY - gone } else { 0.0 };
+    let left = (stay - gone).max(0.0);
     ui.ctx().request_repaint_after(Duration::from_secs_f32(left));
     let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("said"));
     let mut p = ui.painter().clone().with_layer_id(layer);
     p.multiply_opacity(come);
     let galley = p.layout(text.to_string(), regular(14.0), t::TEXT, player.width() - 120.0);
     let size = galley.size() + vec2(54.0, 24.0);
-    // Above a message that is there already.
     let bounce = if app.reduced { 1.0 } else { anim::spring(gone * 1.5) };
-    let y = player.top() - if app.notice.is_some() { 84.0 } else { 34.0 } + 46.0 * (1.0 - bounce);
-    let rect = Rect::from_center_size(pos2(player.center().x, y), size);
+    // Above a notice, in step with it, and never through it.
+    let lift = noticed(app, ui);
+    let bottom = floor - 13.0 - 50.0 * lift + (46.0 - 42.0 * lift) * (1.0 - bounce);
+    let rect = Rect::from_center_size(pos2(player.center().x, bottom - size.y / 2.0), size);
     p.rect(rect, 11.0, t::RAISED, Stroke::new(1.0, t::ACTIVE), StrokeKind::Inside);
     t::leaf(&p, rect.left_center() + vec2(20.0, 0.0), 18.0, 0.35, [t::COPPER, t::APRICOT], 1.0);
     p.galley(rect.min + vec2(36.0, 12.0), galley, t::TEXT);

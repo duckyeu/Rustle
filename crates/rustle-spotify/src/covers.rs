@@ -22,6 +22,19 @@ pub fn is_allowed(url: &str) -> bool {
     })
 }
 
+/// Where a picture is. Spotify writes that in three ways, and sometimes the picture is
+/// somewhere else, like those of old Facebook accounts. These are not opened.
+pub fn address(text: &str) -> Option<String> {
+    let address = if let Some(name) = text.strip_prefix("spotify:image:") {
+        format!("https://i.scdn.co/image/{name}")
+    } else if let Some(names) = text.strip_prefix("spotify:mosaic:") {
+        format!("https://mosaic.scdn.co/300/{}", names.replace(':', ""))
+    } else {
+        text.to_owned()
+    };
+    is_allowed(&address).then_some(address)
+}
+
 pub fn file(folder: &Path, url: &str) -> PathBuf {
     // FNV-1a: stable between versions, and nothing depends on it being hard to forge.
     let hash = url
@@ -88,6 +101,17 @@ mod tests {
             "file:///c:/x",
         ] {
             assert!(!is_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_a_picture_however_its_place_is_written() {
+        let found = |text: &str| address(text).unwrap();
+        assert_eq!(found("spotify:image:ab12"), "https://i.scdn.co/image/ab12");
+        assert_eq!(found("spotify:mosaic:ab:cd:ef:01"), "https://mosaic.scdn.co/300/abcdef01");
+        assert_eq!(found("https://a.spotifycdn.com/image/ab"), "https://a.spotifycdn.com/image/ab");
+        for bad in ["", "spotify:user:someone", "https://example.com/me.jpg"] {
+            assert_eq!(address(bad), None, "{bad}");
         }
     }
 

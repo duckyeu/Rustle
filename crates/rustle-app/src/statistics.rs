@@ -9,11 +9,14 @@ use rustle_spotify::{Favourites, Source, Span};
 
 use crate::anim::{self, ease_out};
 use crate::app::{Action, App, MOST_PLAYED, View, top_songs};
+use crate::browse::{Card, Look};
 use crate::charts::{self, BAR, Entry, Motion};
 use crate::settings::choice;
 use crate::stats::{Listening, Period, month_of, spoken};
 use crate::theme::{self as t, Icon, bold, heavy, line, regular};
-use crate::ui::{Actions, SongLine, grouped, layer, press, scrolling, shaped_cover, song_line, text_button};
+use crate::ui::{
+    Actions, SongLine, card_menu, grouped, layer, press, right_click, scrolling, shaped_cover, song_line, text_button,
+};
 
 const GAP: f32 = 12.0;
 const PAD: f32 = 20.0;
@@ -75,12 +78,14 @@ fn titled(ui: &Ui, inside: Rect, title: &str, about: &str) {
 /// The title of a third of the page. Returns where it ends, and the place for a switch.
 fn head(ui: &Ui, place: Rect, title: &str, about: &str) -> (f32, Rect) {
     const SWITCH: f32 = 276.0;
-    let at = place.min + vec2(4.0, 14.0);
+    let at = place.min + vec2(0.0, 14.0);
     line(ui.painter(), at, Align2::LEFT_CENTER, title, bold(22.0), t::TEXT, place.width());
     let room = place.width() - SWITCH - 20.0;
-    line(ui.painter(), at + vec2(0.0, 25.0), Align2::LEFT_CENTER, about, regular(13.0), t::SECOND, room);
+    let below = at + vec2(0.0, 16.0);
+    let about = t::lines(ui.painter(), below, Align2::LEFT_TOP, about, regular(13.0), t::SECOND, room);
     let switch = Rect::from_min_size(pos2(place.right() - SWITCH, place.top() + 6.0), vec2(SWITCH, 36.0));
-    (place.top() + 62.0, switch)
+    // The reason for a failure can be longer than one line.
+    ((place.top() + 62.0).max(about.bottom() + 12.0), switch)
 }
 
 struct Tile<'a> {
@@ -91,7 +96,9 @@ struct Tile<'a> {
 
 /// Single numbers side by side. Returns where they end.
 fn tiles(app: &App, ui: &mut Ui, place: Rect, y: f32, name: &str, tiles: &[Tile]) -> f32 {
-    let most = ((place.width() + GAP) / (142.0 + GAP)) as usize;
+    // The notes of the larger set are longer.
+    let narrowest = if tiles.len() > 4 { 162.0 } else { 150.0 };
+    let most = ((place.width() + GAP) / (narrowest + GAP)) as usize;
     // Full rows look better than one that is left alone.
     let columns = if most >= tiles.len() { tiles.len() } else { tiles.len().div_ceil(2).min(most).max(1) };
     let wide = (place.width() + GAP) / columns as f32;
@@ -246,8 +253,14 @@ fn here(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
         let entries =
             listening.artists.iter().map(|(name, ms)| Entry { name, value: spoken(*ms), part: *ms as f32 / most });
         let plot = Rect::from_min_max(inside.min + vec2(0.0, 64.0), inside.max);
-        if let Some(i) = charts::bars(ui, plot, entries, again(motion)) {
-            out.push(Action::Open(View::Page(app.artist_page(&listening.artists[i].0))));
+        // Only the names are known here. Without a page to a name, a search has to do.
+        let page = |i: usize| app.artist_page(&listening.artists[i].0);
+        let clicked = charts::bars(ui, plot, entries, again(motion), |i, response, row| {
+            let card = Card { look: Look::Round, ..Card::named(&listening.artists[i].0, page(i)) };
+            right_click(ui, response, row, |ui| card_menu(app, ui, &card, out));
+        });
+        if let Some(i) = clicked {
+            out.push(Action::Open(View::Page(page(i))));
         }
     });
 
@@ -279,7 +292,7 @@ fn songs(
     out: &mut Actions,
 ) -> f32 {
     let Some(page) = app.pages.get(source).filter(|page| !page.tracks.is_empty()) else { return y };
-    let at = pos2(place.left() + 4.0, y + 16.0);
+    let at = pos2(place.left(), y + 16.0);
     let words = line(ui.painter(), at, Align2::LEFT_CENTER, title, bold(16.5), t::TEXT, place.width() - 200.0);
     let button = |i: f32| Rect::from_min_size(pos2(words.right() + 16.0 + 84.0 * i, y + 2.0), vec2(76.0, 28.0));
     let id = |what: &str| format!("{what} {}", title.to_lowercase());
@@ -330,8 +343,13 @@ fn there(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
     if let Some(i) = choice(app, ui, switch, "of favourites", &["4 weeks", "6 months", "All time"], chosen) {
         out.push(Action::Span(SPANS[i]));
     }
+    favourites(app, ui, place, y, span, out)
+}
+
+/// The artists and songs that Spotify counted most often. Returns where they end.
+pub fn favourites(app: &App, ui: &mut Ui, place: Rect, y: f32, span: Span, out: &mut Actions) -> f32 {
     // The favourites of another time stay on screen until the new ones are here.
-    let memory = Id::unique("shown span");
+    let memory = Id::unique(("shown span", *app.view() == View::Stats));
     let answer = app.stats.favourites.get(&span);
     let before = ui.data(|data| data.get_temp::<Span>(memory));
     let shown = if answer.is_some() { Some(span) } else { before };
@@ -345,7 +363,8 @@ fn there(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
             let rect = Rect::from_min_size(pos2(place.left(), y), vec2(place.width(), 84.0));
             card(app, ui, rect, "no favourites", |ui, inside, _| {
                 let at = inside.left_center();
-                line(ui.painter(), at, Align2::LEFT_CENTER, reason, regular(14.0), t::SECOND, inside.width() - 130.0);
+                let room = inside.width() - 130.0;
+                t::lines(ui.painter(), at, Align2::LEFT_CENTER, reason, regular(14.0), t::SECOND, room);
                 let button = Rect::from_center_size(inside.right_center() - vec2(52.0, 0.0), vec2(104.0, 34.0));
                 if text_button(ui, button, "Try again", false, 1.0) {
                     out.push(Action::RetryFavourites);
@@ -413,6 +432,7 @@ fn artists(app: &App, ui: &mut Ui, place: Rect, y: f32, favourites: &Favourites,
         let at = pos2(whole.center().x, whole.bottom() - if rank == 0 { 16.0 } else { 26.0 });
         let color = t::mix(t::TEXT, t::APRICOT, lit);
         line(ui.painter(), at, Align2::CENTER_CENTER, &artist.name, font, color, whole.width() + 18.0);
+        right_click(ui, &response, whole, |ui| card_menu(app, ui, &Card::artist(artist), out));
         if response.clicked() {
             out.push(Action::Open(View::Page(Source::Item(artist.uri))));
         }
@@ -436,9 +456,15 @@ fn artists(app: &App, ui: &mut Ui, place: Rect, y: f32, favourites: &Favourites,
 /// What is in the library. Returns where it ends.
 fn library(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
     let all = &app.stats.collection;
-    let is_here = app.pages.get(&Source::Liked).is_some_and(|page| page.complete);
-    let about = if is_here { "Everything you have saved on Spotify" } else { "Still loading ..." };
-    let (y, _) = head(ui, place, "Your library", about);
+    let liked = app.pages.get(&Source::Liked);
+    let failed = liked.and_then(|page| page.failed.as_deref());
+    let is_here = liked.is_some_and(|page| page.complete);
+    let about = if is_here { "Everything you have saved on Spotify" } else { failed.unwrap_or("Still loading ...") };
+    let (y, beside) = head(ui, place, "Your library", about);
+    let again = Rect::from_min_max(pos2(beside.right() - 104.0, beside.top()), beside.max);
+    if failed.is_some() && text_button(ui, again, "Try again", false, 1.0) {
+        out.push(Action::Retry(Source::Liked));
+    }
     let albums = match &app.albums {
         Some(Ok(albums)) => grouped(albums.len() as u64),
         _ => "...".into(),
@@ -479,11 +505,11 @@ fn library(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
             let decades: Vec<(String, usize)> =
                 all.decades.iter().map(|(year, songs)| (format!("{year}s"), *songs)).collect();
             let plot = Rect::from_min_max(inside.min + vec2(0.0, 62.0), inside.max - vec2(0.0, 12.0));
-            if let Some(i) = charts::counts(ui, plot, &decades, "liked songs", motion) {
-                let mix = Source::Mix(format!("Your {}", decades[i].0));
-                if app.pages.contains_key(&mix) {
-                    out.push(Action::Open(View::Page(mix)));
-                }
+            // Decades with only a few songs have no mix.
+            let mix = |i: usize| Source::Mix(format!("Your {}", decades[i].0));
+            let leads = |i: usize| app.pages.contains_key(&mix(i));
+            if let Some(i) = charts::counts(ui, plot, &decades, "liked songs", motion, leads) {
+                out.push(Action::Open(View::Page(mix(i))));
             }
         });
     }
@@ -509,8 +535,14 @@ fn library(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
             part: artist.songs as f32 / most,
         });
         let plot = Rect::from_min_max(inside.min + vec2(0.0, 64.0), inside.max);
-        if let Some(uri) = charts::bars(ui, plot, entries, motion).and_then(|i| all.most_liked[i].uri) {
-            out.push(Action::Open(View::Page(Source::Item(uri))));
+        let page = |i: usize| all.most_liked[i].uri.map(Source::Item);
+        let clicked = charts::bars(ui, plot, entries, motion, |i, response, row| {
+            let Some(page) = page(i) else { return };
+            let card = Card { look: Look::Round, ..Card::named(&all.most_liked[i].name, page) };
+            right_click(ui, response, row, |ui| card_menu(app, ui, &card, out));
+        });
+        if let Some(page) = clicked.and_then(page) {
+            out.push(Action::Open(View::Page(page)));
         }
     });
     card(app, ui, right, "records", |ui, inside, _| {

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::reader::{Answer, unreadable, within};
 use crate::{Reach, Span};
 
-const PAGES: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+pub const PAGES: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
 /// Spotify knows its questions by these fingerprints. If it changes one, the counts stay
 /// away and everything else keeps working.
 const ALBUM: &str = "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10";
@@ -32,30 +32,55 @@ pub async fn send(
     kind: &'static str,
     body: Bytes,
 ) -> Result<Bytes, Error> {
+    let request = prepared(session, method, address, kind, body).await?;
+    session.http_client().request_body(request).await
+}
+
+/// A request with everything that proves who asks. Getting that may fail too, but then
+/// nothing was sent.
+pub async fn prepared(
+    session: &Session,
+    method: Method,
+    address: &str,
+    kind: &'static str,
+    body: Bytes,
+) -> Result<Request<Bytes>, Error> {
     let token = session.login5().auth_token().await?.access_token;
     let client = session.spclient().client_token().await?;
+    let request = request(method, address, kind, &body)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("client-token", client);
+    Ok(request.body(body)?)
+}
+
+fn request(method: Method, address: &str, kind: &'static str, body: &Bytes) -> http::request::Builder {
     let request = Request::builder()
         .method(method)
         .uri(address)
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header("client-token", client)
-        .header(header::CONTENT_TYPE, kind)
         .header(header::ACCEPT, if kind.starts_with("image/") { JSON } else { kind })
-        .body(body)?;
-    session.http_client().request_body(request).await
+        // The library is silent about it when there is nothing to send, and then a server may
+        // refuse the request.
+        .header(header::CONTENT_LENGTH, body.len());
+    // Nothing is of no kind. Spotify's own app does not name one either.
+    if body.is_empty() { request } else { request.header(header::CONTENT_TYPE, kind) }
 }
 
 async fn post(session: &Session, address: &str, body: &Value) -> Answer<Bytes> {
     within(send(session, Method::POST, address, JSON, body.to_string().into())).await
 }
 
-async fn page(session: &Session, name: &str, fingerprint: &str, about: Value) -> Answer<Value> {
-    let question = json!({
+/// What to send to the service behind Spotify's pages.
+pub fn question(name: &str, fingerprint: &str, about: &Value) -> Value {
+    json!({
         "operationName": name,
         "variables": about,
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": fingerprint } },
-    });
-    serde_json::from_slice(&post(session, PAGES, &question).await?).map_err(unreadable)
+    })
+}
+
+async fn page(session: &Session, name: &str, fingerprint: &str, about: Value) -> Answer<Value> {
+    let answer = post(session, PAGES, &question(name, fingerprint, &about)).await?;
+    serde_json::from_slice(&answer).map_err(unreadable)
 }
 
 /// The reach of an artist, and their popular songs in order.
@@ -192,6 +217,49 @@ fn fields(tuning: &Tuning) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_says_what_it_brings() {
+        let headers = |kind, body: &'static str| {
+            let request = request(Method::POST, "https://example.com/a", kind, &Bytes::from_static(body.as_bytes()));
+            let request = request.body(()).unwrap();
+            [header::CONTENT_LENGTH, header::CONTENT_TYPE, header::ACCEPT]
+                .map(|name| request.headers().get(name).map(|value| value.to_str().unwrap().to_owned()))
+        };
+        let some = |text: &str| Some(text.to_owned());
+        assert_eq!(headers(JSON, "{}"), [some("2"), some(JSON), some(JSON)]);
+        assert_eq!(headers("image/jpeg", "abc"), [some("3"), some("image/jpeg"), some(JSON)]);
+        assert_eq!(headers(JSON, ""), [some("0"), None, some(JSON)], "also that it brings nothing");
+    }
+
+    /// Asks a server on this PC, because the library has its own opinion about headers.
+    #[test]
+    fn the_library_sends_it_like_that() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/a", server.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                seen.extend(byte);
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            String::from_utf8(seen).unwrap().to_lowercase()
+        });
+        let nothing = Bytes::new();
+        let request = request(Method::POST, &address, JSON, &nothing).body(nothing).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let answer = runtime.block_on(async {
+            librespot_core::http_client::HttpClient::new(None).request_body(request).await.unwrap()
+        });
+        let seen = seen.join().unwrap();
+        assert_eq!(answer, "ok");
+        assert!(seen.starts_with("post /a http/1.1\r\n") && seen.contains("\r\ncontent-length: 0\r\n"), "{seen}");
+        assert!(!seen.contains("content-type"), "{seen}");
+    }
 
     #[test]
     fn reads_listeners_and_plays() {

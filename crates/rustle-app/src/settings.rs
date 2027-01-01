@@ -5,17 +5,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Id, Pos2, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
-    pos2, vec2,
+    self, Align2, Color32, CursorIcon, Id, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use rustle_core::tuning::{BANDS, Loudness, MOST_CROSSFADE, MOST_GAIN, Quality, Tuning};
-use rustle_spotify::Account;
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{self, arrive};
 use crate::app::{Action, App};
 use crate::theme::{self as t, bold, line, regular};
-use crate::ui::{Actions, layer, press, scrolling, slider, text_button};
+use crate::ui::{Actions, focus, layer, press, scrolling, slider, text_button};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,13 +27,29 @@ pub struct Settings {
     pub lyrics: bool,
     /// Shows how lyrics in other alphabets sound, in Latin letters.
     pub romanize: bool,
+    /// The language that lyrics are translated to, if they are.
+    pub translate: Option<Arc<str>>,
+    /// Rustle's own DJ instead of Spotify's.
+    pub own_dj: bool,
+    /// By which power of the slider the player's sound gets smaller, as far as it was heard.
+    pub curve: Option<f32>,
     /// The folders that are open in the library.
     pub folders: BTreeSet<Arc<str>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { tuning: None, volume: None, animations: true, lyrics: false, romanize: false, folders: BTreeSet::new() }
+        Self {
+            tuning: None,
+            volume: None,
+            animations: true,
+            lyrics: false,
+            romanize: false,
+            translate: None,
+            own_dj: false,
+            curve: None,
+            folders: BTreeSet::new(),
+        }
     }
 }
 
@@ -84,47 +98,76 @@ pub fn page(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
         );
         line(ui.painter(), origin + vec2(24.0, 44.0), Align2::LEFT_CENTER, "Settings", bold(34.0), t::TEXT, wide);
         let mut y = origin.y + 84.0;
-        let mut section = |ui: &mut Ui, index: usize, tall: f32, content: &mut dyn FnMut(&mut Ui, Rect)| {
+        // Each content says how much more room its explanation needs than one line.
+        let mut section = |ui: &mut Ui, index: usize, tall: f32, content: &mut dyn FnMut(&mut Ui, Rect) -> f32| {
+            let id = Id::unique(("settings card", index));
+            let more = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+            let tall = tall + anim::glide(ui, id.with("more"), more, app.reduced);
             let come = arrive(ui, app.view_at, 0.05 * index as f32, app.reduced);
             let place = Rect::from_min_size(pos2(left, y + 22.0 * (1.0 - come)), vec2(wide, tall));
             let ui = &mut layer(ui, ("section", index), come);
             ui.painter().rect_filled(place, 14.0, Color32::WHITE.gamma_multiply(0.045));
             let near = ui.ctx().animate_bool_responsive(ui.scope_id().with("near"), ui.rect_contains_pointer(place));
             anim::light(ui, place, 14.0, 0.035 * near);
-            content(ui, place.shrink2(vec2(20.0, 0.0)));
+            let needed = content(ui, place.shrink2(vec2(20.0, 0.0)));
+            if needed != more {
+                ui.data_mut(|data| data.insert_temp(id, needed));
+                ui.ctx().request_repaint();
+            }
             y += tall + 12.0;
         };
         section(ui, 0, 146.0, &mut |ui, place| quality(app, ui, place, tuning, out));
         section(ui, 1, 330.0, &mut |ui, place| equalizer(app, ui, place, tuning, out));
         section(ui, 2, if tuning.same_loudness { 124.0 } else { 68.0 }, &mut |ui, place| {
-            loudness(app, ui, place, tuning, out);
+            loudness(app, ui, place, tuning, out)
         });
         section(ui, 7, 108.0, &mut |ui, place| crossfade(ui, place, tuning, out));
+        section(ui, 8, 124.0, &mut |ui, place| {
+            let about = match app.settings.own_dj {
+                false => "Spotify's DJ picks the songs and talks about them, in his own voice.",
+                true => "Songs from your library, picked on this PC. The voice of Windows announces them.",
+            };
+            let more = titles(ui, place, "DJ", about, 0.0);
+            let bar = Rect::from_min_size(place.min + vec2(0.0, 68.0 + more), vec2(place.width(), 40.0));
+            let chosen = usize::from(app.settings.own_dj);
+            if let Some(chosen) = choice(app, ui, bar, "DJ", &["Spotify's", "Rustle's own"], chosen) {
+                out.push(Action::OwnDj(chosen == 1));
+            }
+            more
+        });
         section(ui, 3, 68.0, &mut |ui, place| {
             let about = "Off also saves a little power. Rustle follows Windows if it has them off.";
-            if switch(ui, place, "Animations", about, app.settings.animations) {
+            let (pressed, more) = switch(ui, place, "Animations", about, app.settings.animations);
+            if pressed {
                 out.push(Action::Animations(!app.settings.animations));
             }
+            more
         });
         section(ui, 4, 68.0, &mut |ui, place| {
             let about = "Opens minimized when you sign in to this PC.";
-            if switch(ui, place, "Start with Windows", about, app.autostart) {
+            let (pressed, more) = switch(ui, place, "Start with Windows", about, app.autostart);
+            if pressed {
                 out.push(Action::Autostart(!app.autostart));
             }
+            more
         });
         section(ui, 5, 68.0, &mut |ui, place| {
             let about = "From Spotify's own service, which it does not offer to independent apps.";
-            if switch(ui, place, "Lyrics", about, app.settings.lyrics) {
+            let (pressed, more) = switch(ui, place, "Lyrics", about, app.settings.lyrics);
+            if pressed {
                 out.push(Action::Lyrics(!app.settings.lyrics));
             }
+            more
         });
-        if app.account == Account::Online {
+        if app.is_signed_in() {
             section(ui, 6, 68.0, &mut |ui, place| {
-                titles(ui, place, "Spotify account", "Signing out removes the saved sign-in from this PC.");
+                let about = "Signing out removes the saved sign-in from this PC.";
+                let more = titles(ui, place, "Spotify account", about, BESIDE);
                 let button = Rect::from_center_size(place.right_center() - vec2(42.0, 0.0), vec2(84.0, 32.0));
                 if text_button(ui, button, "Sign out", false, 1.0) {
                     out.push(Action::SignOut);
                 }
+                more
             });
         }
         let about = format!("Rustle {}. An independent app, not made by Spotify.", env!("CARGO_PKG_VERSION"));
@@ -133,16 +176,26 @@ pub fn page(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     });
 }
 
-fn titles(ui: &Ui, place: Rect, title: &str, about: &str) {
+/// Room for a switch or a button beside the words.
+const BESIDE: f32 = 100.0;
+
+/// A title and what it is about, on more than one line if it has to be. Returns how much
+/// taller that is than one line.
+fn titles(ui: &Ui, place: Rect, title: &str, about: &str, beside: f32) -> f32 {
     let at = place.left_top() + vec2(0.0, 25.0);
-    let width = place.width() - 100.0;
+    let width = place.width() - beside;
     line(ui.painter(), at, Align2::LEFT_CENTER, title, bold(15.5), t::TEXT, width);
-    line(ui.painter(), at + vec2(0.0, 21.0), Align2::LEFT_CENTER, about, regular(13.0), t::SECOND, width);
+    let about = ui.painter().layout(about.into(), regular(13.0), t::SECOND, width);
+    let one = about.rows.first().map_or(0.0, |row| row.height());
+    let more = about.size().y - one;
+    ui.painter().galley(at + vec2(0.0, 21.0 - one / 2.0), about, t::SECOND);
+    more
 }
 
-/// A title with a switch at the right end. Returns whether it was switched.
-fn switch(ui: &Ui, place: Rect, title: &str, about: &str, on: bool) -> bool {
-    titles(ui, place, title, about);
+/// A title with a switch at the right end. Returns whether it was switched, and how much
+/// taller than usual it is.
+fn switch(ui: &Ui, place: Rect, title: &str, about: &str, on: bool) -> (bool, f32) {
+    let more = titles(ui, place, title, about, BESIDE);
     let track = Rect::from_center_size(pos2(place.right() - 23.0, place.top() + 34.0), vec2(46.0, 26.0));
     let response = ui.interact(track, ui.scope_id().with(title), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, title));
@@ -154,20 +207,18 @@ fn switch(ui: &Ui, place: Rect, title: &str, about: &str, on: bool) -> bool {
     // Stretches a little on its way.
     let size = vec2(18.0 + 8.0 * (part * (1.0 - part) * 4.0), 18.0);
     p.rect_filled(Rect::from_center_size(knob, size), 6.0, t::mix(t::TEXT, t::ON_COPPER, part));
-    if response.has_focus() {
-        p.rect_stroke(track.expand(3.0), 11.0, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
-    }
-    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    focus(ui, &response, track.expand(4.0), 13.0);
+    (response.on_hover_cursor(CursorIcon::PointingHand).clicked(), more)
 }
 
-fn crossfade(ui: &Ui, place: Rect, tuning: Tuning, out: &mut Actions) {
+fn crossfade(ui: &Ui, place: Rect, tuning: Tuning, out: &mut Actions) -> f32 {
     let seconds = tuning.crossfade.min(MOST_CROSSFADE);
     let about = match seconds {
         0 => "Off. Each song plays to its end.",
         _ => "Songs fade into each other. The last one of a list, or before the DJ talks, stops early.",
     };
-    titles(ui, place, "Crossfade", about);
-    let bar = Rect::from_min_max(place.min + vec2(0.0, 76.0), pos2(place.right() - 64.0, place.top() + 81.0));
+    let more = titles(ui, place, "Crossfade", about, 0.0);
+    let bar = Rect::from_min_size(place.min + vec2(0.0, 76.0 + more), vec2(place.width() - 64.0, 5.0));
     let part = f32::from(seconds) / f32::from(MOST_CROSSFADE);
     let mut shown = seconds;
     if let Some((part, _)) = slider(ui, bar, "Crossfade seconds", part) {
@@ -179,6 +230,7 @@ fn crossfade(ui: &Ui, place: Rect, tuning: Tuning, out: &mut Actions) {
     let text = if shown == 0 { "Off".to_owned() } else { format!("{shown} s") };
     let at = pos2(place.right(), bar.center().y);
     line(ui.painter(), at, Align2::RIGHT_CENTER, &text, bold(14.0), t::TEXT, 50.0);
+    more
 }
 
 /// Buttons in a row, of which one is chosen. Returns another one if it was pressed.
@@ -203,32 +255,33 @@ pub fn choice(app: &App, ui: &Ui, bar: Rect, what: &str, names: &[&str], chosen:
     pressed
 }
 
-fn loudness(app: &App, ui: &Ui, place: Rect, tuning: Tuning, out: &mut Actions) {
+fn loudness(app: &App, ui: &Ui, place: Rect, tuning: Tuning, out: &mut Actions) -> f32 {
     const LEVELS: [Loudness; 3] = [Loudness::Quiet, Loudness::Normal, Loudness::Loud];
-    let above = Rect::from_min_size(place.min, vec2(place.width(), 68.0));
     let about = match tuning.same_loudness {
         true => "Quiet and loud songs play at a similar volume. Loud is the loudest Spotify offers.",
         false => "Off. Songs play as loud as they were made.",
     };
-    if switch(ui, above, "Same loudness", about, tuning.same_loudness) {
+    let (pressed, more) = switch(ui, place, "Same loudness", about, tuning.same_loudness);
+    if pressed {
         out.push(Action::Tune(Tuning { same_loudness: !tuning.same_loudness, ..tuning }));
     }
     if tuning.same_loudness {
         let chosen = LEVELS.iter().position(|level| *level == tuning.loudness).unwrap_or(2);
-        let bar = Rect::from_min_size(above.left_bottom(), vec2(place.width(), 40.0));
+        let bar = Rect::from_min_size(place.min + vec2(0.0, 68.0 + more), vec2(place.width(), 40.0));
         if let Some(level) = choice(app, ui, bar, "loudness", &["Quiet", "Normal", "Loud"], chosen) {
             out.push(Action::Tune(Tuning { loudness: LEVELS[level], ..tuning }));
         }
     }
+    more
 }
 
-fn quality(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Actions) {
+fn quality(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Actions) -> f32 {
     let chosen = QUALITIES.iter().position(|(quality, ..)| *quality == tuning.quality).unwrap_or(0);
-    titles(ui, place, "Sound quality", QUALITIES[chosen].2);
+    let more = titles(ui, place, "Sound quality", QUALITIES[chosen].2, 0.0);
     let now = if app.quality.is_empty() { String::new() } else { format!("Now playing: {}", app.quality) };
     let corner = place.right_top() + vec2(0.0, 25.0);
     line(ui.painter(), corner, Align2::RIGHT_CENTER, &now, regular(12.5), t::APRICOT, 220.0);
-    let bar = Rect::from_min_size(place.min + vec2(0.0, 64.0), vec2(place.width(), 40.0));
+    let bar = Rect::from_min_size(place.min + vec2(0.0, 64.0 + more), vec2(place.width(), 40.0));
     let names = QUALITIES.map(|(_, name, _)| name);
     if let Some(quality) = choice(app, ui, bar, "quality", &names, chosen) {
         out.push(Action::Tune(Tuning { quality: QUALITIES[quality].0, ..tuning }));
@@ -245,13 +298,18 @@ fn quality(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Action
     if can_apply && text_button(ui, button, "Apply now", false, 1.0) {
         out.push(Action::TuneNow);
     }
-    line(ui.painter(), at, Align2::LEFT_CENTER, note, regular(12.5), t::MUTED, place.width());
+    let room = place.width() - if can_apply { button.width() + 10.0 } else { 0.0 };
+    line(ui.painter(), at, Align2::LEFT_CENTER, note, regular(12.5), t::MUTED, room);
+    more
 }
 
-fn equalizer(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Actions) {
-    if switch(ui, place, "Equalizer", "Spotify's own six bands. Drag them or pick a preset.", tuning.equalizer) {
+fn equalizer(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Actions) -> f32 {
+    let about = "Spotify's own six bands. Drag them or pick a preset.";
+    let (pressed, more) = switch(ui, place, "Equalizer", about, tuning.equalizer);
+    if pressed {
         out.push(Action::Tune(Tuning { equalizer: !tuning.equalizer, ..tuning }));
     }
+    let place = place.with_min_y(place.top() + more);
     let gains = tuning.gains();
     let mut x = place.left();
     for (name, bands) in PRESETS {
@@ -301,11 +359,9 @@ fn equalizer(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Acti
         let lit = ui.ctx().animate_bool_responsive(id.with("lit"), response.hovered() || response.dragged());
         let p = ui.painter();
         p.vline(knobs[i].x, graph.y_range(), Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.06 + 0.10 * lit)));
+        focus(ui, &response, Rect::from_center_size(knobs[i], Vec2::splat(23.0 + 5.0 * lit)), 9.0);
         let knob = Rect::from_center_size(knobs[i], Vec2::splat(15.0 + 5.0 * lit));
         p.rect_filled(knob, 6.0, t::mix(t::ACTIVE, t::mix(t::TEXT, t::APRICOT, lit), strength));
-        if response.has_focus() {
-            p.rect_stroke(knob.expand(3.0), 8.0, Stroke::new(2.0, t::COPPER), StrokeKind::Inside);
-        }
         let label = if lit > 0.5 { format!("{:+.1} dB", gains[i]) } else { name.to_owned() };
         let at = pos2(knobs[i].x, graph.bottom() + 26.0);
         line(p, at, Align2::CENTER_CENTER, &label, regular(12.0), t::mix(t::MUTED, t::TEXT, lit), step);
@@ -330,6 +386,7 @@ fn equalizer(app: &App, ui: &mut Ui, place: Rect, tuning: Tuning, out: &mut Acti
         }
         response.on_hover_cursor(CursorIcon::ResizeVertical);
     }
+    more
 }
 
 /// A smooth line through the knobs, with a soft fill towards zero.
@@ -382,6 +439,9 @@ mod tests {
             animations: false,
             lyrics: true,
             romanize: true,
+            translate: Some("pt-BR".into()),
+            own_dj: true,
+            curve: Some(2.5),
             folders: ["e".into()].into(),
         };
         settings.save(&folder);

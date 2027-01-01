@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Align2, Color32, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use rustle_core::{AlbumRef, Artist, Image};
 use rustle_spotify::Source;
 
@@ -16,7 +16,10 @@ use crate::moods;
 use crate::sky;
 use crate::statistics;
 use crate::theme::{self as t, Icon, bold, heavy, line, regular};
-use crate::ui::{Actions, CARD, SongLine, cover, layer, press, scrolling, shaped_cover, song_line, text_button};
+use crate::ui::{
+    Actions, CARD, SongLine, card_menu, cover, layer, press, right_click, scrolling, shaped_cover, song_line,
+    text_button,
+};
 
 /// Height of a card, and of a shelf with its title.
 pub const TALL: f32 = CARD + 72.0;
@@ -45,6 +48,11 @@ pub enum Look {
 }
 
 impl Card {
+    /// A page of which only the name is known.
+    pub fn named(name: &str, source: Source) -> Self {
+        Self { name: name.into(), about: String::new(), images: Arc::default(), source, look: Look::Plain }
+    }
+
     pub fn album(album: &AlbumRef) -> Option<Self> {
         let artist = album.artists.first().map(|artist| artist.name.to_string()).unwrap_or_default();
         let about = match album.released {
@@ -76,7 +84,8 @@ impl Card {
 
 /// A cover with its name. Lifts and glows in the color of the cover under the pointer.
 pub fn card(app: &App, ui: &mut Ui, place: Rect, card: &Card, index: usize, out: &mut Actions) {
-    if !ui.is_rect_visible(place) {
+    // Those just out of sight too, so that the keyboard can go on.
+    if !ui.is_rect_visible(place.expand2(vec2(0.0, SHELF))) {
         return;
     }
     let come = arrive(ui, app.view_at, 0.05 + 0.035 * index.min(14) as f32, app.reduced);
@@ -113,6 +122,7 @@ pub fn card(app: &App, ui: &mut Ui, place: Rect, card: &Card, index: usize, out:
             return out.push(Action::PlayAll(card.source.clone()));
         }
     }
+    right_click(ui, &response, place, |ui| card_menu(app, ui, card, out));
     if response.clicked() {
         let radius = if card.look == Look::Round { CARD / 2.0 } else { 8.0 };
         flight::depart(ui, &card.source, &card.name, &card.images, art, radius);
@@ -168,26 +178,54 @@ fn behind(app: &App, ui: &Ui, art: Rect, card: &Card, id: Id, lit: f32) {
 
 const SECOND_CLICK: f64 = 0.45;
 
-/// Opens a page from its card. The card is gone by the time of a second click, so
-/// [`second_click`] has to wait for that one.
+/// How far the hand may move between the two clicks of a double click.
+const SHAKE: f32 = 12.0;
+
+/// What a second click plays, and when and where the first one was.
+type Opened = (Option<Source>, f64, Pos2);
+
+/// Opens a page from its card.
 fn open(ui: &Ui, source: &Source, out: &mut Actions) {
-    let time = ui.input(|input| input.time);
-    ui.data_mut(|data| data.insert_temp(Id::unique("opened"), (source.clone(), time)));
+    opened(ui, Some(source.clone()));
     out.push(Action::Open(View::Page(source.clone())));
 }
 
-/// Plays a page if its card was clicked twice. For that moment, nothing on the new page
-/// can be pressed by accident.
+/// Remembers that a click has opened a page. Whatever was clicked is gone by the time of a
+/// second click, so [`second_click`] has to wait for that one.
+pub fn opened(ui: &Ui, songs: Option<Source>) {
+    let click = ui.input(|input| {
+        // Nobody presses a key twice by habit.
+        let at = input.pointer.interact_pos().filter(|_| input.pointer.primary_clicked());
+        at.map(|at| (input.time, at))
+    });
+    if let Some((time, at)) = click {
+        ui.data_mut(|data| data.insert_temp::<Opened>(Id::unique("opened"), (songs, time, at)));
+    }
+}
+
+/// The same for everything else that leads to a page, unless a card has said more already.
+pub fn page_opened(ui: &Ui) {
+    let now = ui.input(|input| input.time);
+    let known = ui.data(|data| data.get_temp::<Opened>(Id::unique("opened")));
+    if known.is_none_or(|(_, time, _)| time != now) {
+        opened(ui, None);
+    }
+}
+
+/// Plays a page if its card was clicked twice. For that moment, nothing that comes to lie
+/// below the mouse on the new page can be pressed by accident. Everything else can.
 pub fn second_click(ui: &Ui, rect: Rect, out: &mut Actions) {
     let id = Id::unique("opened");
-    let time = ui.input(|input| input.time);
-    let Some((source, at)) = ui.data(|data| data.get_temp::<(Source, f64)>(id)) else { return };
-    if time - at > SECOND_CLICK {
-        return ui.data_mut(|data| data.remove::<(Source, f64)>(id));
+    let now = ui.input(|input| input.time);
+    let Some((songs, time, at)) = ui.data(|data| data.get_temp::<Opened>(id)) else { return };
+    if now - time > SECOND_CLICK {
+        return ui.data_mut(|data| data.remove::<Opened>(id));
     }
-    if ui.interact(rect, id, Sense::click()).clicked() {
-        ui.data_mut(|data| data.remove::<(Source, f64)>(id));
-        out.push(Action::PlayAll(source));
+    let place = Rect::from_center_size(at, Vec2::splat(2.0 * SHAKE)).intersect(rect);
+    if place.is_positive() && ui.interact(place, id, Sense::CLICK).clicked() {
+        // It stays, because some click three times.
+        ui.data_mut(|data| data.insert_temp::<Opened>(id, (None, time, at)));
+        out.extend(songs.map(Action::PlayAll));
     }
 }
 
@@ -209,6 +247,10 @@ pub fn albums(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
         };
         let below = at + vec2(0.0, 34.0);
         line(ui.painter(), below, Align2::LEFT_CENTER, &about, regular(14.5), t::SECOND, rect.width() - 48.0);
+        let again = Rect::from_min_size(below + vec2(0.0, 26.0), vec2(116.0, 38.0));
+        if matches!(app.albums, Some(Err(_))) && text_button(ui, again, "Try again", true, 1.0) {
+            out.push(Action::RetryAlbums);
+        }
         let columns = (((rect.width() - 24.0) / STEP) as usize).max(1);
         let wide = (rect.width() - 24.0) / columns as f32;
         let top = 100.0;
@@ -231,13 +273,14 @@ fn play_button(ui: &Ui, center: egui::Pos2, name: &str, shown: f32) -> bool {
 }
 
 /// A row of cards that is turned page by page. Returns its height.
-fn shelf(app: &App, ui: &mut Ui, place: Rect, title: &str, about: &str, cards: &[Card], out: &mut Actions) -> f32 {
+pub fn shelf(app: &App, ui: &mut Ui, place: Rect, title: &str, about: &str, cards: &[Card], out: &mut Actions) -> f32 {
     if cards.is_empty() {
         return 0.0;
     }
     let place = Rect::from_min_size(place.min, vec2(place.width(), SHELF));
     let fits = ((place.width() / STEP) as usize).max(1);
-    let id = Id::unique(("shelf", title));
+    // Every page begins with its first card, also if another one has a shelf of the same name.
+    let id = Id::unique(("shelf", app.view(), title));
     let mut first = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or(0).min(cards.len().saturating_sub(fits));
     if ui.is_rect_visible(place) {
         let at = place.min + vec2(12.0, 22.0);
@@ -303,13 +346,13 @@ fn releases(app: &App) -> Vec<Card> {
     app.discoveries.releases.iter().filter_map(|album| Card::album(album)).collect()
 }
 
-pub fn home(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions) {
+pub fn home(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     let area = egui::ScrollArea::vertical().id_salt("home").auto_shrink(false).scroll_source(scrolling(app));
     area.show_viewport(ui, |ui, _| {
         let origin = ui.max_rect().min;
         let wide = rect.width() - 32.0;
         let hero = Rect::from_min_size(origin + vec2(16.0, 16.0), vec2(wide, 196.0));
-        banner(app, ui, hero, time, out);
+        banner(app, ui, hero, out);
         let mut y = hero.bottom() + 14.0;
         y += tiles(app, ui, Rect::from_min_size(pos2(hero.left(), y), vec2(wide, 0.0)), out) + 8.0;
         y += lately(app, ui, Rect::from_min_size(pos2(hero.left(), y), vec2(wide, 0.0)), out);
@@ -341,14 +384,14 @@ pub fn home(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions) {
     });
 }
 
-fn banner(app: &App, ui: &mut Ui, place: Rect, time: f64, out: &mut Actions) {
+fn banner(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) {
     if !ui.is_rect_visible(place) {
         return;
     }
     let come = arrive(ui, app.view_at, 0.0, app.reduced);
     let ui = &mut layer(ui, "banner", come);
     ui.set_clip_rect(place.expand(1.0).intersect(ui.clip_rect()));
-    let time = if app.reduced { 0.0 } else { time };
+    let time = if app.reduced { 0.0 } else { anim::clock(ui, Id::unique("sky"), 1.0) };
     let hour = (app.hour)();
     sky::draw(ui.painter(), place, hour, time);
     let p = ui.painter();
@@ -358,7 +401,8 @@ fn banner(app: &App, ui: &mut Ui, place: Rect, time: f64, out: &mut Actions) {
         _ => "Good evening",
     };
     let x = place.left() + 28.0 - 20.0 * (1.0 - come);
-    let width = place.width() - 300.0;
+    // As far as the sun or the moon.
+    let width = place.width() - 232.0;
     line(p, pos2(x, place.top() + 52.0), Align2::LEFT_CENTER, hello, bold(36.0), t::TEXT, width);
     let about = match hour {
         5..=11 => "Something good to start the day?",
@@ -409,6 +453,9 @@ fn tiles(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
         }
         let at = art.right_center() + vec2(12.0 + 3.0 * lit, 0.0);
         line(ui.painter(), at, Align2::LEFT_CENTER, name, bold(14.0), t::TEXT, tile.right() - at.x - 12.0 - 40.0 * lit);
+        let (name_of, look) = (name.clone(), Look::Plain);
+        let page = Card { name: name_of, about: String::new(), images: images.clone(), source: source.clone(), look };
+        right_click(ui, &response, tile, |ui| card_menu(app, ui, &page, out));
         if lit > 0.05 && play_button(ui, tile.right_center() - vec2(26.0, 0.0), name, lit) {
             out.push(Action::PlayAll(source.clone()));
         } else if response.clicked() {
@@ -416,7 +463,14 @@ fn tiles(app: &App, ui: &mut Ui, place: Rect, out: &mut Actions) -> f32 {
             open(ui, source, out);
         }
     }
-    all.len().div_ceil(columns) as f32 * 66.0
+    let waiting = if app.is_filling() { all.len()..6 } else { 0..0 };
+    for i in waiting.clone() {
+        let at = place.min + vec2((i % columns) as f32 * wide, (i / columns) as f32 * 66.0);
+        let time = ui.input(|input| input.time);
+        anim::waiting(ui.painter(), Rect::from_min_size(at, vec2(wide - 10.0, 56.0)), 12.0, time);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    all.len().max(waiting.end).div_ceil(columns) as f32 * 66.0
 }
 
 pub fn discover(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions) {
@@ -448,7 +502,7 @@ pub fn discover(app: &App, ui: &mut Ui, rect: Rect, time: f64, out: &mut Actions
         if empty {
             let liked = app.pages.get(&Source::Liked);
             let text = match liked {
-                Some(page) if page.complete => "Like a few songs in Spotify, and suggestions will appear here.",
+                Some(page) if page.complete => "Like a few songs, and suggestions will appear here.",
                 Some(page) if page.failed.is_some() => {
                     "Your liked songs could not be loaded, so there are no suggestions yet."
                 }
@@ -619,7 +673,8 @@ fn spotlight(app: &App, ui: &mut Ui, place: Rect, all: &[(&str, &Card)], time: f
     let (kind, card) = all[now];
     let wanted = card.images.iter().find_map(|image| app.washes.get(&image.url)).unwrap_or(&anim::PLAIN);
     let colors = anim::blend(ui, id.with("colors"), wanted, app.reduced);
-    anim::flow(ui.painter(), place, 16.0, &colors, if app.reduced { 0.0 } else { time });
+    let flowing = if app.reduced { 0.0 } else { anim::clock(ui, id.with("flow"), 1.0) };
+    anim::flow(ui.painter(), place, 16.0, &colors, flowing);
     // What was chosen glides in. The time since then is kept apart from the countdown.
     let (shown, at) = ui.data(|data| data.get_temp::<(usize, f64)>(id.with("shown"))).unwrap_or((now, -9.0));
     let at = if shown == now { at } else { time };

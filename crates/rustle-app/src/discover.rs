@@ -76,10 +76,11 @@ pub fn mixes(liked: &[Track], heard: &HashSet<Uri>, seed: u64) -> Vec<Mix> {
         }
     };
     let missed = liked.iter().filter(|track| !heard.contains(&track.uri)).collect();
-    add("Long time no hear".into(), "Liked songs you haven't played in Rustle lately", missed);
+    // Short enough for a card.
+    add("Long time no hear".into(), "Not played here lately", missed);
     for (uri, name) in top_artists(liked).into_iter().take(ARTIST_MIXES) {
         let by = |track: &&Track| track.artists.iter().any(|artist| artist.uri == Some(uri));
-        add(format!("Your {name}"), "Every song of theirs you liked", liked.iter().filter(by).collect());
+        add(format!("Your {name}"), "Every song you liked", liked.iter().filter(by).collect());
     }
     let decade = |track: &Track| track.album.released.map(|date| date.year / 10 * 10);
     let mut decades: Vec<u16> = liked.iter().filter_map(decade).collect::<HashSet<_>>().into_iter().collect();

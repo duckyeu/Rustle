@@ -10,9 +10,10 @@ use rustle_core::{
     AlbumKind, AlbumRef, Artist, ArtistRef, Folder, Image, Kind, Length, Playlist, ReleaseDate, Track, Uri,
 };
 use rustle_spotify::{
-    Change, Cover, Favourites, Group, Head, LyricLine, Lyrics, Member, News, Outcome, Profile, Reach, Source, Span,
-    Together,
+    Change, Cover, DjSet, Favourites, Group, Head, Listed, LyricLine, Lyrics, Member, News, Outcome, Pick, Profile,
+    Reach, Side, Someone, Source, Span, Talk, Together, Translation, Who,
 };
+use rustle_win::speech::silence;
 
 const ARTISTS: [&str; 16] = [
     "Quillon Vey",
@@ -51,6 +52,29 @@ const PLAYLISTS: [&str; 12] = [
     "First coffee",
     "Autumn walks",
 ];
+/// Those that are on the listener's profile, and those that nobody else can open.
+const ON_PROFILE: [usize; 5] = [1, 4, 6, 7, 11];
+const PRIVATE: [usize; 2] = [2, 8];
+const PEOPLE: [&str; 14] = [
+    "Juno Marsh",
+    "Teo Lindgren",
+    "Mira",
+    "Ambrose Vale",
+    "kettle.and.co",
+    "Nadia P.",
+    "Old Harbour Radio",
+    "Sunniva",
+    "Finn & Ida",
+    "Paolo",
+    "the quiet one",
+    "Rosalind Achterberg-Montgomery the Younger",
+    "Ziya",
+    "Bo",
+];
+/// The person with more followers than anybody wants to look through, and the one who keeps
+/// everything private.
+const RADIO: usize = 6;
+const QUIET: usize = 10;
 
 fn uri(kind: Kind, number: usize) -> Uri {
     Uri::new(kind, &format!("1Demo{number:017}")).expect("22 letters and digits")
@@ -102,7 +126,7 @@ fn playlists() -> Vec<Playlist> {
         owner_name: "Demo".into(),
         images: picture(100 + number),
         total: 40,
-        public: false,
+        public: ON_PROFILE.contains(&number),
         collaborative: false,
         folders: if (6..9).contains(&number) { evenings.clone() } else { Arc::default() },
         owned: number != 3,
@@ -138,6 +162,48 @@ pub fn favourites(span: Span) -> Favourites {
     }
 }
 
+/// Spotify's DJ needs a moment for every answer.
+pub const MOMENT: Duration = Duration::from_millis(500);
+
+/// What an invented DJ plays. He has two sets, and begins again after them.
+pub fn dj(after: Option<&str>) -> DjSet {
+    let is_second = after == Some("second");
+    let songs: Vec<Track> = (0..5).map(|i| track(if is_second { 31 } else { 12 } + i * 3)).collect();
+    let (first, last) = (&songs[0], &songs[4]);
+    let [intro, jump] = if is_second {
+        [
+            format!(
+                "Alright, let's turn it up a little. The next few are for dancing around the kitchen, and nobody \
+                 has to see it. {} go first, with {}.",
+                first.artist_line(),
+                first.name
+            ),
+            format!("Not your mood? I hear you. Let's try something with more life in it. {}.", first.name),
+        ]
+    } else {
+        [
+            format!(
+                "Hey, good to have you back. I went through what you've had on repeat, and I found a few songs that \
+                 belong right next to it. Here's {}, with {}.",
+                first.artist_line(),
+                first.name
+            ),
+            format!("No problem, let's go somewhere else. This is {}.", first.artist_line()),
+        ]
+    };
+    let outro = Talk::invented(&format!("That was {}. Stay with me.", last.name));
+    let mut picks: Vec<Pick> =
+        songs.into_iter().map(|track| Pick { track, intro: None, jump: None, outro: None }).collect();
+    (picks[0].intro, picks[0].jump) = (Some(Talk::invented(&intro)), Some(Talk::invented(&jump)));
+    picks[4].outro = Some(outro);
+    DjSet { picks, next: Some(if is_second { "first" } else { "second" }.into()) }
+}
+
+/// Takes as long as saying it, but nothing is heard.
+pub fn voice(talk: &Talk) -> Arc<[u8]> {
+    silence(Duration::from_millis(300 + 60 * talk.text.len() as u64))
+}
+
 fn artist(number: usize) -> Artist {
     Artist { uri: uri(Kind::Artist, number), name: ARTISTS[number].into(), images: picture(200 + number) }
 }
@@ -150,41 +216,252 @@ pub fn change(change: Change, has: impl Fn(Uri, Uri) -> bool) -> News {
             Outcome::Already
         }
         Change::Picture { .. } => Outcome::Pictured("demo:9".into()),
+        Change::Portrait(Some((address, _))) => Outcome::Pictured(address.clone()),
         _ => Outcome::Done,
     };
     News::Changed(change, Ok(outcome))
 }
 
-/// Invented words, with a break in the middle.
-pub fn lyrics(song: Uri) -> News {
-    const WORDS: [&str; 19] = [
-        "",
-        "I left the kettle singing to the wall",
-        "And took the long way over Harbour Street",
-        "The radio was dreaming in the hall",
-        "Of paper boats and pavement in the heat",
-        "Oh, carry me slowly",
-        "Carry me slowly home",
-        "",
-        "There's copper in the gutter when it rains",
-        "A pocketful of buttons and a key, and nobody remembers what for",
-        "We counted all the windows of the trains",
-        "And every seventh window looked like me",
-        "Oh, carry me slowly",
-        "Carry me slowly home",
-        "",
-        "If the morning asks, I'm sleeping",
-        "If the evening asks, I'm gone",
-        "Leave a little lantern on",
-        "Унеси меня домой, где ещё горит окно",
-    ];
-    let line = |(i, text): (usize, &&str)| LyricLine { at: i as u32 * 4200, text: (*text).into() };
-    let lines = WORDS.iter().enumerate().map(line).collect();
-    News::Lyrics(song, Ok(Some(Lyrics { lines, synced: true, by: "the demo".into() })))
+/// Whether nobody else can open a playlist of the listener.
+pub fn private(playlist: Uri) -> News {
+    News::Private(playlist, Ok(PRIVATE.contains(&number(playlist))))
 }
 
+/// What an earlier start has found out about that.
+pub fn known_private() -> [News; 2] {
+    PRIVATE.map(|number| private(uri(Kind::Playlist, number)))
+}
+
+fn someone(number: usize) -> Someone {
+    let name = PEOPLE[number % PEOPLE.len()];
+    Someone {
+        who: Who::Person(format!("person{number}").into()),
+        name: if number < PEOPLE.len() { name.into() } else { format!("{name} {}", number / PEOPLE.len() + 1).into() },
+        images: if number % 4 == 1 { Arc::default() } else { picture(210 + number % 60) },
+        followers: number as u64 * 37 % 90,
+    }
+}
+
+fn star(number: usize) -> Someone {
+    let Artist { uri, name, images } = artist(number % ARTISTS.len());
+    Someone { who: Who::Artist(uri), name, images, followers: 402_518 / (number as u64 + 1) }
+}
+
+/// Whom the demo listener follows.
+fn follows() -> Vec<Someone> {
+    [2, 3, 7, 11, 14, 1, 8].into_iter().map(star).chain([someone(3)]).collect()
+}
+
+fn number_of(account: &str) -> Option<usize> {
+    account.strip_prefix("person")?.parse().ok()
+}
+
+/// The two lists of the listener or of somebody else.
+pub fn circle(whose: Option<Arc<str>>, side: Side) -> News {
+    let number = whose.as_deref().map(number_of);
+    if number == Some(None) {
+        return News::Circle(whose, side, Err("Spotify does not know this person.".into()));
+    }
+    let number = number.flatten();
+    let list = match (number, side) {
+        (None, Side::Followers) => (0..12).map(someone).collect(),
+        (None, Side::Following) => follows(),
+        (Some(QUIET), _) => Vec::new(),
+        // Spotify never sends more than the first thousand.
+        (Some(RADIO), Side::Followers) => (0..1000).map(someone).collect(),
+        (Some(number), Side::Followers) => (number + 1..number + 7).map(someone).collect(),
+        (Some(number), Side::Following) => {
+            (number..number + 5).map(star).chain((number + 2..number + 5).map(someone)).collect()
+        }
+    };
+    News::Circle(whose, side, Ok(list))
+}
+
+/// The page of somebody else.
+pub fn person(account: &str) -> News {
+    let Some(number) = number_of(account) else {
+        return News::Person(account.into(), Err("Spotify does not know this person.".into()));
+    };
+    let Someone { who, name, images, .. } = someone(number);
+    let is_quiet = number == QUIET;
+    let listed = |i: usize| Listed {
+        uri: uri(Kind::Playlist, 40 + number * 3 + i),
+        name: PLAYLISTS[(number * 3 + i) % PLAYLISTS.len()].into(),
+        images: picture(140 + number * 3 + i),
+        followers: i as u64 * 7,
+    };
+    let count = |some: u64| (!is_quiet).then_some(some);
+    let profile = Profile {
+        account: account.into(),
+        name: name.to_string(),
+        images,
+        link: who.web_url(),
+        followers: count(if number == RADIO { 44_043 } else { 6 }),
+        following: count(8),
+        total: count(4),
+        playlists: if is_quiet { Vec::new() } else { (0..4).map(listed).collect() },
+        recent: if is_quiet { Vec::new() } else { (number..number + 6).map(|i| artist(i % ARTISTS.len())).collect() },
+        follows: None,
+        is_followed: follows().iter().any(|one| one.who == who),
+        is_fixed: false,
+    };
+    News::Person(account.into(), Ok(profile))
+}
+
+/// Invented words with a break in the middle, and what they mean in other languages. Every
+/// fifth song is Spanish, and the one after it Japanese.
+pub fn lyrics(song: Uri, language: Option<Arc<str>>) -> News {
+    type Lines = &'static [&'static str];
+    let (own, words, others): (&str, Lines, Vec<(&str, Lines)>) = match number(song) % 5 {
+        3 => ("es", &SPANISH, vec![("en", &SPANISH_IN_ENGLISH), ("de", &SPANISH_IN_GERMAN)]),
+        4 => ("ja", &JAPANESE, vec![("en", &JAPANESE_IN_ENGLISH)]),
+        _ => ("en", &WORDS, vec![("de", &WORDS_IN_GERMAN)]),
+    };
+    let line = |(i, text): (usize, &&str)| LyricLine { at: i as u32 * 4200, text: (*text).into() };
+    let translation = |(language, lines): (&str, &[&str])| Translation {
+        language: language.into(),
+        lines: lines.iter().map(|line| (*line).into()).collect(),
+    };
+    let lyrics = Lyrics {
+        lines: words.iter().enumerate().map(line).collect(),
+        synced: true,
+        by: "the demo".into(),
+        language: own.into(),
+        translations: others.into_iter().filter(|_| language.is_some()).map(translation).collect(),
+        trouble: None,
+    };
+    News::Lyrics(song, language, Ok(Some(lyrics)))
+}
+
+const WORDS: [&str; 19] = [
+    "",
+    "I left the kettle singing to the wall",
+    "And took the long way over Harbour Street",
+    "The radio was dreaming in the hall",
+    "Of paper boats and pavement in the heat",
+    "Oh, carry me slowly",
+    "Carry me slowly home",
+    "",
+    "There's copper in the gutter when it rains",
+    "A pocketful of buttons and a key, and nobody remembers what for",
+    "We counted all the windows of the trains",
+    "And every seventh window looked like me",
+    "Oh, carry me slowly",
+    "Carry me slowly home",
+    "",
+    "If the morning asks, I'm sleeping",
+    "If the evening asks, I'm gone",
+    "Leave a little lantern on",
+    "Унеси меня домой, где ещё горит окно",
+];
+const WORDS_IN_GERMAN: [&str; 19] = [
+    "",
+    "Ich ließ den Kessel singen für die Wand",
+    "Und nahm den langen Weg am Hafen lang",
+    "Das Radio im Flur hat leis geträumt",
+    "Von Booten aus Papier und heißem Teer",
+    "Oh, trag mich langsam",
+    "Trag mich langsam nach Haus",
+    "",
+    "Im Rinnstein liegt Kupfer, wenn es regnet",
+    "Eine Tasche voller Knöpfe und ein Schlüssel, und niemand weiß noch, wofür",
+    "Wir zählten alle Fenster aller Züge",
+    "Und jedes siebte Fenster sah aus wie ich",
+    "Oh, trag mich langsam",
+    "Trag mich langsam nach Haus",
+    "",
+    "Fragt der Morgen, sag, ich schlafe",
+    "Fragt der Abend, bin ich fort",
+    "Lass eine kleine Laterne an",
+    "Trag mich nach Haus, wo noch ein Fenster brennt",
+];
+const SPANISH: [&str; 12] = [
+    "",
+    "Dejé la luna encendida en la cocina",
+    "Y el gato aprendió a cantar",
+    "La calle huele a naranjas y a gasolina",
+    "Y yo no sé regresar",
+    "Vuela, papel, vuela",
+    "Que el viento sabe leer",
+    "",
+    "Tu nombre escrito en un billete de tren",
+    "Se borra cuando va a llover",
+    "Vuela, papel, vuela",
+    "Que mañana es ayer",
+];
+const SPANISH_IN_ENGLISH: [&str; 12] = [
+    "",
+    "I left the moon on in the kitchen",
+    "And the cat learned how to sing",
+    "The street smells of oranges and gasoline",
+    "And I don't know the way back",
+    "Fly, paper, fly",
+    "The wind knows how to read",
+    "",
+    "Your name, written on a train ticket",
+    "Fades whenever it is about to rain",
+    "Fly, paper, fly",
+    "Tomorrow is yesterday",
+];
+const SPANISH_IN_GERMAN: [&str; 12] = [
+    "",
+    "Ich ließ den Mond in der Küche an",
+    "Und die Katze lernte singen",
+    "Die Straße riecht nach Orangen und Benzin",
+    "Und ich finde nicht zurück",
+    "Flieg, Papier, flieg",
+    "Der Wind kann lesen",
+    "",
+    "Dein Name auf einem Fahrschein",
+    "Verblasst, wenn der Regen kommt",
+    "Flieg, Papier, flieg",
+    "Denn morgen ist gestern",
+];
+const JAPANESE: [&str; 8] = [
+    "",
+    "紙の舟が川をくだる",
+    "よるの まどに あかりが ひとつ",
+    "ゆっくり かえろう",
+    "",
+    "あめの においが する",
+    "傘はまだ駅にある",
+    "ゆっくり かえろう",
+];
+const JAPANESE_IN_ENGLISH: [&str; 8] = [
+    "",
+    "A paper boat drifts down the river",
+    "One light in the window of the night",
+    "Let's go home slowly",
+    "",
+    "It smells of rain",
+    "The umbrella is still at the station",
+    "Let's go home slowly",
+];
+
+/// How long a new picture of the listener is on its way.
+pub const UPLOAD: Duration = Duration::from_millis(900);
+
 pub fn profile() -> News {
-    News::Profile(Profile { name: "Demo listener".into(), images: picture(3), followers: Some(12) })
+    let listed = |(i, number): (usize, usize)| Listed {
+        uri: uri(Kind::Playlist, number),
+        name: PLAYLISTS[number].into(),
+        images: picture(100 + number),
+        followers: [3, 1, 0, 1204, 0][i],
+    };
+    News::Profile(Ok(Profile {
+        account: "inventedforthedemo".into(),
+        name: "Demo listener".into(),
+        images: picture(3),
+        link: "https://open.spotify.com/user/inventedforthedemo".into(),
+        followers: Some(12),
+        following: Some(8),
+        total: Some(5),
+        playlists: ON_PROFILE.into_iter().enumerate().map(listed).collect(),
+        recent: [6, 9, 2, 13, 0, 5].map(artist).into(),
+        follows: Some(follows()),
+        is_followed: false,
+        is_fixed: false,
+    }))
 }
 
 /// Friends who come to the listener's own group one after the other.

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Ui, pos2, vec2};
+use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Ui, Vec2, pos2, vec2};
 
 use crate::theme as t;
 
@@ -22,7 +22,11 @@ pub fn keep_still(ui: &Ui, still: bool) {
 }
 
 pub fn is_still(ui: &Ui) -> bool {
-    ui.data(|data| data.get_temp(egui::Id::unique("still"))).unwrap_or(false)
+    stays_still(ui.ctx())
+}
+
+fn stays_still(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(egui::Id::unique("still"))).unwrap_or(false)
 }
 
 /// How far the answer to a press has come, from 0 to 1. A change of `state` counts as well,
@@ -125,8 +129,38 @@ pub fn glide(ui: &Ui, id: egui::Id, to: f32, reduced: bool) -> f32 {
 
 /// Lands a little too far and comes back, like something with weight.
 pub fn spring(seconds: f32) -> f32 {
-    let time = seconds.max(0.0);
-    1.0 - (-6.5 * time).exp() * ((5.0 * time).cos() + 1.3 * (5.0 * time).sin())
+    pull((0.0, 0.0), 1.0, seconds).0
+}
+
+/// The same for something that may be moving already: the place and the speed of it, so many
+/// seconds after they were `from` and it began to be drawn `to` another place.
+pub fn pull(from: (f32, f32), to: f32, seconds: f32) -> (f32, f32) {
+    if seconds <= 0.0 {
+        return from;
+    }
+    let (sin, cos) = (5.0 * seconds).sin_cos();
+    let rest = (-6.5 * seconds).exp();
+    let way = to - from.0;
+    let side = (6.5 * way - from.1) / 5.0;
+    let left = rest * (way * cos + side * sin);
+    (to - left, 6.5 * left + 5.0 * rest * (way * sin - side * cos))
+}
+
+/// Seconds for scenery, which only pass while it is drawn. After a rest it goes on from where
+/// it was, and it does not jump either when its speed changes.
+pub fn clock(ui: &Ui, id: egui::Id, speed: f64) -> f64 {
+    /// Fewer pictures than that are no longer a movement.
+    const SLOWEST: f64 = 0.1;
+    let now = ui.input(|input| input.time);
+    ui.data_mut(|data| {
+        let (time, last) = data.get_temp_mut_or_insert_with(id.with("clock"), || (2.0_f64, now));
+        let step = now - *last;
+        if step < SLOWEST {
+            *time += step * speed;
+        }
+        *last = now;
+        *time
+    })
 }
 
 /// Uncovers a new page from below, behind three ribbons that sweep up. The small sister of
@@ -320,15 +354,26 @@ pub fn glow(p: &Painter, center: Pos2, radius: f32, color: Color32) {
     p.add(Shape::mesh(mesh));
 }
 
-/// The place of something that is still on its way, with a light passing over it.
+/// The place of something that is still on its way. One soft light passes over all such
+/// places of a panel.
 pub fn waiting(p: &Painter, rect: Rect, radius: f32, time: f64) {
+    const REACH: f32 = 130.0;
     p.rect_filled(rect, radius, t::RAISED);
-    let at = ((time * 0.8 + f64::from(rect.top()) * 0.0008).fract() as f32 * 1.8 - 0.4) * rect.width();
-    let light = Rect::from_min_max(pos2(rect.left() + at, rect.top()), pos2(rect.left() + at + 70.0, rect.bottom()));
-    let light = light.intersect(rect.shrink2(vec2(radius * 0.4, 0.0)));
-    if light.is_positive() {
-        p.rect_filled(light, CornerRadius::same(4), t::HOVER.gamma_multiply(0.8));
+    let panel = p.clip_rect().intersect(p.ctx().content_rect());
+    // Further down it is a little later, so the light leans.
+    let part = (0.62 * time - 0.0006 * f64::from(rect.center().y - panel.top())).rem_euclid(1.0) as f32;
+    let at = panel.left() - REACH + (panel.width() + 2.0 * REACH) * part;
+    if (at - rect.center().x).abs() > REACH + rect.width() / 2.0 || stays_still(p.ctx()) {
+        return;
     }
+    let across = (rect.width() / 12.0).clamp(4.0, 80.0) as usize;
+    let column = |(along, cut): (f32, f32)| {
+        let x = rect.left() + along;
+        let far = ((x - at) / REACH).abs().min(1.0);
+        let color = t::ACTIVE.gamma_multiply(0.75 * (1.0 - far * far).powi(2));
+        (x, [rect.top() + cut, rect.bottom() - cut], color)
+    };
+    strip(p, rounded(rect.width(), radius, across).map(column));
 }
 
 /// A small level meter for the song that is playing.
@@ -342,6 +387,21 @@ pub fn meter(p: &Painter, center: Pos2, color: Color32, time: f64, moving: bool)
             1.0,
             color,
         );
+    }
+}
+
+/// A thin arc that runs around something round while it is on its way.
+pub fn orbit(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
+    const STEPS: usize = 30;
+    let time = if is_still(ui) { 0.0 } else { ui.input(|input| input.time) };
+    // It gets longer and shorter while it turns.
+    let length = 1.5 + 0.9 * (time * 2.1).sin() as f32;
+    let start = (time * 4.4 % std::f64::consts::TAU) as f32 - length / 2.0;
+    let point = |i: usize| center + radius * Vec2::angled(start + length * i as f32 / STEPS as f32);
+    ui.painter().circle_stroke(center, radius, egui::Stroke::new(2.0, color.gamma_multiply(0.18)));
+    ui.painter().add(Shape::line((0..=STEPS).map(point).collect(), egui::Stroke::new(2.0, color)));
+    if !is_still(ui) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
 }
 

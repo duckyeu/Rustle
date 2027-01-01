@@ -9,6 +9,7 @@ use eframe::egui::{
 use crate::anim::{ease_out, glide};
 use crate::stats::{Column, spoken};
 use crate::theme::{self as t, bold, line, regular};
+use crate::ui::{arrived, into_view};
 
 pub const INK: Color32 = Color32::from_rgb(0xD8, 0x70, 0x3F);
 /// From little to much.
@@ -74,6 +75,9 @@ pub fn tip(ui: &Ui, motion: Motion, at: Pos2, value: &str, about: &str) {
 /// Something in a chart that the pointer can be on.
 fn target(ui: &Ui, rect: Rect, id: impl egui::AsIdSalt, label: String, sense: Sense) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(id), sense);
+    if arrived(ui, &response) {
+        into_view(ui, rect);
+    }
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
     response
 }
@@ -218,8 +222,15 @@ pub struct Entry<'a> {
 
 pub const BAR: f32 = 38.0;
 
-/// A list with a bar below each name. Returns the entry that was clicked.
-pub fn bars<'a>(ui: &Ui, place: Rect, entries: impl Iterator<Item = Entry<'a>>, motion: Motion) -> Option<usize> {
+/// A list with a bar below each name. Returns the entry that was clicked. `menu` can add what
+/// else can be done with an entry.
+pub fn bars<'a>(
+    ui: &Ui,
+    place: Rect,
+    entries: impl Iterator<Item = Entry<'a>>,
+    motion: Motion,
+    mut menu: impl FnMut(usize, &Response, Rect),
+) -> Option<usize> {
     let mut clicked = None;
     let p = ui.painter();
     for (i, entry) in entries.enumerate() {
@@ -237,6 +248,7 @@ pub fn bars<'a>(ui: &Ui, place: Rect, entries: impl Iterator<Item = Entry<'a>>, 
         let bar = Rect::from_min_size(pos2(row.left(), y + 11.0), vec2(wide, 6.0));
         let round = CornerRadius { nw: 0, sw: 0, ne: 3, se: 3 };
         p.rect_filled(bar, round, t::mix(INK, t::APRICOT, lit));
+        menu(i, &response, row);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             clicked = Some(i);
         }
@@ -245,7 +257,15 @@ pub fn bars<'a>(ui: &Ui, place: Rect, entries: impl Iterator<Item = Entry<'a>>, 
 }
 
 /// Counted things side by side, each with its number. Returns the one that was clicked.
-pub fn counts(ui: &Ui, place: Rect, entries: &[(String, usize)], unit: &str, motion: Motion) -> Option<usize> {
+/// `leads` says which of them have a page behind them.
+pub fn counts(
+    ui: &Ui,
+    place: Rect,
+    entries: &[(String, usize)],
+    unit: &str,
+    motion: Motion,
+    leads: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let most = entries.iter().map(|(_, count)| *count).max().unwrap_or(0).max(1);
     let plot = Rect::from_min_max(place.min + vec2(0.0, 18.0), place.max - vec2(0.0, 24.0));
     let p = ui.painter();
@@ -255,7 +275,8 @@ pub fn counts(ui: &Ui, place: Rect, entries: &[(String, usize)], unit: &str, mot
     for (i, (name, count)) in entries.iter().enumerate() {
         let x = plot.left() + slot * (i as f32 + 0.5);
         let lane = Rect::from_center_size(pos2(x, place.center().y), vec2(slot, place.height()));
-        let response = target(ui, lane, ("count", i), format!("{name}: {count} {unit}"), Sense::click());
+        let sense = if leads(i) { Sense::click() } else { Sense::hover() };
+        let response = target(ui, lane, ("count", i), format!("{name}: {count} {unit}"), sense);
         let lit = ui.ctx().animate_bool_responsive(response.id.with("lit"), response.hovered() || response.has_focus());
         let grown = motion.grown(ui, 0.05 * i as f32);
         let tall = plot.height() * *count as f32 / most as f32 * grown;
@@ -269,7 +290,7 @@ pub fn counts(ui: &Ui, place: Rect, entries: &[(String, usize)], unit: &str, mot
         }
         let color = t::mix(t::MUTED, t::TEXT, lit);
         line(p, pos2(x, plot.bottom() + 15.0), Align2::CENTER_CENTER, name, regular(11.5), color, slot + 6.0);
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if sense.senses_click() && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             clicked = Some(i);
         }
     }
