@@ -142,33 +142,51 @@ pub fn render(size: u32) -> Vec<u8> {
     pixels
 }
 
-/// A Windows `.ico` file with one picture for each size, from 1 to 256 pixels.
-pub fn ico(sizes: &[u32]) -> Vec<u8> {
-    let pictures: Vec<(u32, Vec<u8>)> = sizes
-        .iter()
-        .map(|&size| (size, bitmap(size, &render(size))))
-        .collect();
-    let mut file = Vec::new();
-    file.extend(0u16.to_le_bytes());
-    file.extend(1u16.to_le_bytes());
-    file.extend((pictures.len() as u16).to_le_bytes());
-    let mut offset = 6 + 16 * pictures.len();
-    for (size, data) in &pictures {
+const ICON: u16 = 3;
+const ICON_GROUP: u16 = 14;
+
+/// The mark as a compiled Windows resource (`.res`), with one picture for each size, from 1 to
+/// 256 pixels. The linker puts it into the program, where Windows takes the icon for the file,
+/// for shortcuts and for the taskbar once Rustle is pinned. The icon of a window is not enough:
+/// it only exists while the window does.
+pub fn resource(sizes: &[u32]) -> Vec<u8> {
+    // An empty entry comes first. It tells this format from the one of 16-bit Windows.
+    let mut file = entry(0, 0, &[]);
+    let mut group = Vec::new();
+    group.extend(0u16.to_le_bytes());
+    group.extend(1u16.to_le_bytes());
+    group.extend((sizes.len() as u16).to_le_bytes());
+    for (id, &size) in (1u16..).zip(sizes) {
+        let picture = bitmap(size, &render(size));
         // The format stores 256 as 0.
-        file.extend([(size % 256) as u8, (size % 256) as u8, 0, 0]);
-        file.extend(1u16.to_le_bytes());
-        file.extend(32u16.to_le_bytes());
-        file.extend((data.len() as u32).to_le_bytes());
-        file.extend((offset as u32).to_le_bytes());
-        offset += data.len();
+        group.extend([(size % 256) as u8, (size % 256) as u8, 0, 0]);
+        group.extend(1u16.to_le_bytes());
+        group.extend(32u16.to_le_bytes());
+        group.extend((picture.len() as u32).to_le_bytes());
+        group.extend(id.to_le_bytes());
+        file.extend(entry(ICON, id, &picture));
     }
-    for (_, data) in pictures {
-        file.extend(data);
-    }
+    file.extend(entry(ICON_GROUP, 1, &group));
     file
 }
 
-/// The bitmap format used inside `.ico` files: rows from the bottom up, BGRA,
+/// One resource: a header of 32 bytes, then the data, filled up to a multiple of four.
+fn entry(kind: u16, id: u16, data: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(32 + data.len() + 3);
+    entry.extend((data.len() as u32).to_le_bytes());
+    entry.extend(32u32.to_le_bytes());
+    // 0xFFFF says that a number follows instead of a name.
+    for number in [0xFFFF, kind, 0xFFFF, id] {
+        entry.extend(number.to_le_bytes());
+    }
+    // Versions, flags and language stay empty: the icon is the same everywhere.
+    entry.extend([0; 16]);
+    entry.extend(data);
+    entry.resize(entry.len().next_multiple_of(4), 0);
+    entry
+}
+
+/// The bitmap format used for icons: rows from the bottom up, BGRA,
 /// followed by a one-bit mask that stays empty because the alpha channel decides.
 fn bitmap(size: u32, rgba: &[u8]) -> Vec<u8> {
     let mask_bytes = size.div_ceil(32) * 4 * size;
@@ -205,17 +223,36 @@ mod tests {
     }
 
     #[test]
-    fn icon_file_describes_its_contents() {
-        let file = ico(&[16, 256]);
+    fn resource_describes_its_contents() {
+        let file = resource(&[17, 256]);
+        let short = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
         let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        assert_eq!(&file[..6], [0, 0, 1, 0, 2, 0]);
-        assert_eq!((file[6], file[22]), (16, 0));
-        let (first_len, first_at) = (number(14), number(18));
-        let (second_len, second_at) = (number(30), number(34));
-        assert_eq!(first_at, 6 + 2 * 16);
-        assert_eq!(first_len, 40 + 16 * 16 * 4 + 16 * 4);
-        assert_eq!(second_at, first_at + first_len);
-        assert_eq!(file.len(), second_at + second_len);
-        assert_eq!(number(second_at), 40);
+        let mut entries = Vec::new();
+        let mut at = 0;
+        while at < file.len() {
+            assert_eq!(number(at + 4), 32);
+            assert_eq!((short(at + 8), short(at + 12)), (0xFFFF, 0xFFFF));
+            entries.push((short(at + 10), short(at + 14), at + 32, number(at)));
+            at += 32 + number(at).next_multiple_of(4);
+        }
+        let [empty, small, large, group] = entries[..] else {
+            panic!("four entries, not {}", entries.len())
+        };
+        assert_eq!((empty.0, empty.1, empty.3), (0, 0, 0));
+        assert_eq!((small.0, small.1), (ICON, 1));
+        assert_eq!(small.3, 40 + 17 * 17 * 4 + 17 * 4);
+        assert_eq!((large.0, large.1), (ICON, 2));
+        assert_eq!((group.0, group.1, group.3), (ICON_GROUP, 1, 6 + 2 * 14));
+        assert_eq!(
+            file[group.2..group.2 + 8],
+            [0, 0, 1, 0, 2, 0, 17, 17],
+            "two icons, the first with 17 pixels"
+        );
+        assert_eq!(file[group.2 + 20], 0, "256 is stored as 0");
+        for (at, picture) in [(group.2 + 6, small), (group.2 + 20, large)] {
+            assert_eq!(number(at + 8), picture.3);
+            assert_eq!(short(at + 12), picture.1);
+            assert_eq!(number(picture.2), 40, "a picture begins with its header");
+        }
     }
 }

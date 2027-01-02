@@ -31,10 +31,12 @@ mod statistics;
 mod stats;
 mod theme;
 mod ui;
+mod update;
 mod whirl;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, UserAttentionType, ViewportCommand};
@@ -199,7 +201,11 @@ impl eframe::App for Rustle {
         }
         for event in self.app.receive() {
             match event {
-                SystemEvent::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+                SystemEvent::Quit => {
+                    // Also if a restart was asked for and still waits for Spotify.
+                    self.app.restarts.store(false, Ordering::Relaxed);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
                 SystemEvent::ShowWindow | SystemEvent::Launched(_) => self.show(ctx),
                 event => self.app.system(&event, time),
             }
@@ -242,13 +248,32 @@ fn graphics() -> WgpuConfiguration {
     WgpuConfiguration { wgpu_setup: WgpuSetup::CreateNew(setup), ..Default::default() }
 }
 
+/// Draws one picture of the demo without a window, a player or the network. A new version has to
+/// manage that before it takes the place of the old one.
+fn can_draw() -> bool {
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, std::env::temp_dir().join("rustle-check-without-files"), true);
+    let room = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0));
+    let input = egui::RawInput { screen_rect: Some(room), ..Default::default() };
+    let mut drawn = ctx.run_ui(input, |ui| ui::draw(&mut app, ui));
+    drawn.textures_delta.clear(); // There is no graphics card that wants them.
+    !drawn.shapes.is_empty()
+}
+
 fn main() -> eframe::Result {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything else: the old version asks this while it is running itself.
+    if let [check, version] = &arguments[..]
+        && check == update::CHECK
+    {
+        let is_it = update::Version::parse(version) == Some(update::Version::own());
+        std::process::exit(if is_it && can_draw() { 0 } else { 1 });
+    }
     let is_demo = arguments.iter().any(|argument| argument == "--demo");
     let minimized = arguments.iter().any(|argument| argument == "--minimized");
     // The demo may run beside the real one.
     let instance = if is_demo { "Rustle demo" } else { "Rustle" };
-    let _only = match instance::claim(instance) {
+    let only = match instance::claim(instance) {
         Ok(None) => {
             instance::forward(instance, &arguments, Duration::from_secs(3));
             return Ok(());
@@ -268,12 +293,25 @@ fn main() -> eframe::Result {
         wgpu_options: graphics(),
         ..Default::default()
     };
-    eframe::run_native(
+    let restarts = Arc::new(AtomicBool::new(false));
+    let again = restarts.clone();
+    let result = eframe::run_native(
         "Rustle",
         options,
         Box::new(move |cc| {
-            let app = App::new(&cc.egui_ctx, folder, is_demo);
+            let mut app = App::new(&cc.egui_ctx, folder, is_demo);
+            app.restarts = restarts;
             Ok(Box::new(Rustle { app, minimized, shell: None, instance, stays_until: None }))
         }),
-    )
+    );
+    // The next one would only hand over to this one and leave.
+    drop(only);
+    if again.load(Ordering::Relaxed)
+        && let Ok(program) = std::env::current_exe()
+    {
+        // Somebody asked for that and wants to see it, even if this one had started minimized.
+        let arguments = arguments.iter().filter(|argument| *argument != "--minimized");
+        let _ = std::process::Command::new(program).args(arguments).spawn();
+    }
+    result
 }

@@ -299,6 +299,23 @@ fn the_settings_fit_in_every_state() {
         changed(app);
         app.act(Action::Together(Together::Start), 0.0, 0.8);
     };
+    use crate::update::{Progress, Version};
+    let version = Version::parse("10.20.30").unwrap();
+    let ready = move |app: &mut App| app.update = Progress::Ready(version);
+    let loading = move |app: &mut App| app.update = Progress::Loading(version);
+    // The longest of them.
+    let failed = |app: &mut App| {
+        app.update = Progress::Failed("The download was damaged, so it was removed. Rustle tries again later.".into());
+    };
+    go_through(
+        &[
+            ("settings-update-ready", View::Settings, &ready),
+            ("settings-update-loading", View::Settings, &loading),
+            ("settings-update-failed", View::Settings, &failed),
+        ],
+        4000.0,
+        faults,
+    );
     go_through(
         &[("settings-changed", View::Settings, &changed), ("settings-shared", View::Settings, &shared)],
         4000.0,

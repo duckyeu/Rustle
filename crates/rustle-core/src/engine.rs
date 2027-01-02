@@ -45,6 +45,13 @@ pub enum Command {
     },
     /// Replaces what follows the current item.
     SetNext(Option<Uri>),
+    /// What a song is called. Spotify sometimes plays the same song from another release,
+    /// under another address, and then only the names tell that it is the right one.
+    Name {
+        item: Uri,
+        title: Arc<str>,
+        artist: Arc<str>,
+    },
     Play,
     Pause,
     Seek(Duration),
@@ -93,7 +100,8 @@ pub enum Event {
 /// Why nothing is playing. Each one has its own explanation and next step on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
-    /// This item cannot be played. Others may work.
+    /// This item cannot be played. Others may work. The engine is silent or about to be, and
+    /// waits for the next command.
     Unavailable(Uri),
     /// The engine is not installed or not paired yet.
     NeedsSetup,

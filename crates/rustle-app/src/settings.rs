@@ -14,6 +14,7 @@ use crate::anim::{self, arrive};
 use crate::app::{Action, App};
 use crate::theme::{self as t, bold, line, regular};
 use crate::ui::{Actions, focus, layer, press, scrolling, slider, text_button};
+use crate::update::{Progress, Version};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -35,6 +36,8 @@ pub struct Settings {
     pub curve: Option<f32>,
     /// The folders that are open in the library.
     pub folders: BTreeSet<Arc<str>>,
+    /// New versions of Rustle are fetched from GitHub without asking.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +52,7 @@ impl Default for Settings {
             own_dj: false,
             curve: None,
             folders: BTreeSet::new(),
+            updates: true,
         }
     }
 }
@@ -151,6 +155,7 @@ pub fn page(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
             }
             more
         });
+        section(ui, 9, 108.0, &mut |ui, place| updates(app, ui, place, out));
         section(ui, 5, 68.0, &mut |ui, place| {
             let about = "From Spotify's own service, which it does not offer to independent apps.";
             let (pressed, more) = switch(ui, place, "Lyrics", about, app.settings.lyrics);
@@ -174,6 +179,44 @@ pub fn page(app: &App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
         line(ui.painter(), pos2(left + 4.0, y + 12.0), Align2::LEFT_CENTER, &about, regular(12.5), t::MUTED, wide);
         ui.set_height(y - origin.y + 40.0);
     });
+}
+
+fn updates(app: &App, ui: &Ui, place: Rect, out: &mut Actions) -> f32 {
+    let about = "Rustle fetches new versions from GitHub by itself and uses them at its next start.";
+    let (pressed, more) = switch(ui, place, "Automatic updates", about, app.settings.updates);
+    if pressed {
+        out.push(Action::Updates(!app.settings.updates));
+    }
+    let own = Version::own();
+    let now = match &app.update {
+        Progress::Unknown => format!("You have version {own}."),
+        Progress::Looking => "Looking for a new version ...".into(),
+        Progress::Loading(version) => format!("Getting version {version} ..."),
+        Progress::Ready(version) => format!("Version {version} is ready for the next start."),
+        Progress::Newest => format!("You have the newest version, {own}."),
+        Progress::Failed(reason) => reason.to_string(),
+    };
+    let button = Rect::from_min_size(pos2(place.right() - 104.0, place.top() + 64.0 + more), vec2(104.0, 30.0));
+    let at = pos2(place.left(), button.center().y);
+    let width = place.width() - button.width() - 12.0;
+    let words = ui.painter().layout(now, regular(12.5), t::APRICOT, width);
+    let one = words.rows.first().map_or(0.0, |row| row.height());
+    let taller = words.size().y - one;
+    ui.painter().galley(at - vec2(0.0, one / 2.0), words, t::APRICOT);
+    match app.update {
+        Progress::Looking | Progress::Loading(_) => anim::orbit(ui, button.center(), 8.0, t::COPPER),
+        Progress::Ready(_) => {
+            if text_button(ui, button, "Restart now", true, 1.0) {
+                out.push(Action::Restart);
+            }
+        }
+        _ => {
+            if text_button(ui, button, "Check now", false, 1.0) {
+                out.push(Action::Update);
+            }
+        }
+    }
+    more + taller
 }
 
 /// Room for a switch or a button beside the words.
@@ -443,6 +486,7 @@ mod tests {
             own_dj: true,
             curve: Some(2.5),
             folders: ["e".into()].into(),
+            updates: false,
         };
         settings.save(&folder);
         assert_eq!(Settings::load(&folder), settings);

@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -3875,11 +3875,11 @@ dependencies = [
 
 [[package]]
 name = "rustle-avatars"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustle-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustle-core",
  "serde_json",
@@ -3897,15 +3897,15 @@ dependencies = [
 
 [[package]]
 name = "rustle-mark"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustle-motion"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustle-spotify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustle-core",
  "serde",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows 0.101.0",
 ]

@@ -85,6 +85,11 @@ impl Dj {
         self.speaking.is_some() || !self.lines.is_empty()
     }
 
+    /// Whether what plays next is up to him now, and comes without further ado.
+    pub(super) fn decides(&self) -> bool {
+        self.waiting || self.cue.is_some() || self.is_talking()
+    }
+
     pub fn is_heard(&self) -> bool {
         self.speaking.is_some() && !self.held
     }

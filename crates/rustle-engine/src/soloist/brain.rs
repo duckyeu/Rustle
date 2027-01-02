@@ -3,6 +3,10 @@
 //! Rustle owns the queue, but Soloist can only append to its own. So the next song is
 //! handed over shortly before it is needed, and if plans change after that, Rustle steps
 //! in just before the end, so that the wrong song is never heard.
+//!
+//! Soloist never says that a song cannot be played. It passes over it in silence and goes on
+//! with a song of its own choice. That must not be taken for a choice of the listener, so
+//! every song that was not asked for raises the question what became of the one that was.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -28,6 +32,20 @@ const QUIET: u64 = 4_000;
 const NEAR_END: u64 = 3_000;
 const START_LIMIT: u64 = 15_000;
 const PAUSE_LIMIT: u64 = 1_000;
+/// How long the wanted song may still take once another one has begun instead. That one may
+/// only be late news, so a moment is needed.
+const STRAY_LIMIT: u64 = 4_000;
+/// A song that is left this soon, and of which no more than `HEARD` was played, did not work.
+const FRESH: u64 = 10_000;
+const HEARD: u64 = 2_000;
+/// How long Soloist may do nothing with a song that has just begun.
+const IDLE_LIMIT: u64 = 3_000;
+/// When to ask for the next song if Soloist does not go on to it by itself.
+const LATE: u64 = 5_000;
+/// How long Soloist may still talk about songs that the listener has skipped since.
+const LATE_NEWS: u64 = 5_000;
+/// How many names of songs are kept in mind: those around the current one.
+const MOST_NAMES: usize = 8;
 
 pub enum Input {
     Do(Command),
@@ -54,6 +72,15 @@ struct Wanted {
     playing: bool,
     /// When to give up. Only set once Soloist has been asked.
     until: Option<u64>,
+    /// Nobody chose it: it is asked for because it was next. Plans may still change.
+    was_next: bool,
+}
+
+/// What a song is called, in small letters.
+struct Name {
+    uri: Uri,
+    title: String,
+    artist: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +110,20 @@ pub struct Brain {
     quiet_until: u64,
     /// The song that Soloist moved on to by itself and that was stopped.
     intruder: Option<Uri>,
+    names: VecDeque<Name>,
+    /// What was asked for and when. Each of them may still begin for a moment, also after the
+    /// listener has chosen another one.
+    asked: VecDeque<(Uri, u64)>,
+    /// A song that Spotify plays under another address: that address, and the song's own.
+    alias: Option<(Uri, Uri)>,
+    /// When the current song began.
+    begun_at: u64,
+    /// When a song that began but does not play is given up.
+    idle_until: Option<u64>,
+    /// When the next song should have begun by itself, while the ending is `Prepared`.
+    late_at: u64,
+    /// The listener paused when the next song was due, so it must not begin by itself.
+    held: bool,
     playing: bool,
     position: u64,
     position_at: u64,
@@ -107,6 +148,13 @@ impl Default for Brain {
             ending: Ending::No,
             quiet_until: 0,
             intruder: None,
+            names: VecDeque::new(),
+            asked: VecDeque::new(),
+            alias: None,
+            begun_at: 0,
+            idle_until: None,
+            late_at: 0,
+            held: false,
             playing: false,
             position: 0,
             position_at: 0,
@@ -157,8 +205,12 @@ impl Brain {
         }
         match self.ending {
             Ending::Pausing { until } => return Some(until),
-            Ending::Finished | Ending::Prepared => return None,
+            Ending::Prepared => return (!self.held).then_some(self.late_at),
+            Ending::Finished => return None,
             Ending::No => {}
+        }
+        if self.idle_until.is_some() {
+            return self.idle_until;
         }
         let end = self.end()?;
         let lead = if self.should_hand_over() { self.hand_over() } else { self.lead() };
@@ -230,14 +282,25 @@ impl Brain {
     fn tick(&mut self, now: u64, out: &mut Outputs) {
         if let Some(wanted) = &self.wanted {
             if wanted.until.is_some_and(|until| until <= now) {
-                tell(out, Event::Problem(Problem::Unavailable(wanted.uri)));
-                self.wanted = None;
+                self.give_up(wanted.uri, now, out);
             }
             return;
+        }
+        if self.idle_until.is_some_and(|until| until <= now)
+            && let Some(song) = &self.song
+        {
+            return self.give_up(song.uri, now, out);
         }
         if let Ending::Pausing { until } = self.ending {
             if until <= now {
                 self.finish(now, out);
+            }
+            return;
+        }
+        if self.ending == Ending::Prepared && self.late_at <= now && !self.held {
+            match self.follows() {
+                Some(next) => self.go_on(next, now, out),
+                None => self.finish(now, out),
             }
             return;
         }
@@ -257,8 +320,10 @@ impl Brain {
                 send(out, "pause");
                 self.ending = Ending::Pausing { until: now + PAUSE_LIMIT };
             }
-            Some(next) if self.queued.front() == Some(&next) => self.ending = Ending::Prepared,
-            Some(next) => self.start(next, 0, true, now, out),
+            Some(next) if self.queued.front() == Some(&next) => {
+                (self.ending, self.late_at) = (Ending::Prepared, end.max(now) + LATE);
+            }
+            Some(next) => self.go_on(next, now, out),
         }
     }
 
@@ -273,13 +338,85 @@ impl Brain {
         }
     }
 
+    /// Nothing will come of this song. The app says what to play instead, and until then
+    /// nothing else is accepted.
+    fn give_up(&mut self, uri: Uri, now: u64, out: &mut Outputs) {
+        (self.wanted, self.idle_until) = (None, None);
+        if !self.is_shared() {
+            (self.ending, self.playing) = (Ending::Finished, false);
+            self.quiet_until = now + QUIET;
+            self.queued.retain(|queued| *queued != uri);
+            self.next.take_if(|next| *next == uri);
+        }
+        tell(out, Event::Problem(Problem::Unavailable(uri)));
+    }
+
+    /// Another song began instead of the wanted one. The next moments decide.
+    fn doubt(&mut self, instead: Option<Uri>, now: u64) {
+        let Some(wanted) = &mut self.wanted else { return };
+        if let Some(until) = &mut wanted.until {
+            *until = (*until).min(now + STRAY_LIMIT);
+            self.intruder = instead.or(self.intruder);
+        }
+    }
+
+    /// Whether the current song has only just begun and hardly anything of it was played.
+    fn is_unheard(&self, now: u64) -> bool {
+        let is_ours = self.song.is_some() && !self.foreign && !self.is_shared() && self.ending == Ending::No;
+        is_ours && now < self.begun_at + FRESH && self.position(now) < HEARD
+    }
+
+    fn name(&mut self, uri: Uri, title: &str, artist: &str) {
+        self.names.retain(|name| name.uri != uri);
+        self.names.truncate(MOST_NAMES - 1);
+        self.names.push_front(Name { uri, title: title.to_lowercase(), artist: artist.to_lowercase() });
+    }
+
+    /// Whether this song was asked for a moment ago, before the one that counts now.
+    fn is_late_news(&self, uri: Uri, now: u64) -> bool {
+        self.asked.iter().any(|(asked, at)| *asked == uri && now < at + LATE_NEWS)
+    }
+
+    /// Which song this is. One with another address may still be the one that was asked for,
+    /// from another release.
+    fn recognise(&mut self, item: &Value) -> Option<Uri> {
+        let uri: Uri = item["uri"].as_str()?.parse().ok()?;
+        // The next song may have the same name, so this comes first while nothing changes.
+        let current = self.song.as_ref().map(|song| song.uri);
+        let is_current = self.alias.is_some_and(|(address, song)| address == uri && Some(song) == current);
+        if is_current && self.wanted.is_none() && self.ending == Ending::No {
+            return current;
+        }
+        let expected =
+            [self.wanted.as_ref().map(|wanted| wanted.uri), self.queued.front().copied(), self.next, current];
+        let text = |value: &Value| value["decorations"]["identity"]["name"].as_str().map(str::to_lowercase);
+        let Some(title) = text(item).filter(|_| !self.is_shared() && !expected.contains(&Some(uri))) else {
+            return Some(uri);
+        };
+        let artist = text(&item["decorations"]["creators"][0]["entity"]);
+        let is_it = |song: &Uri| {
+            let same = |name: &Name| {
+                name.uri == *song && name.title == title && artist.as_ref().is_none_or(|artist| name.artist == *artist)
+            };
+            self.names.iter().any(same)
+        };
+        let found = expected.into_iter().flatten().find(is_it);
+        if let Some(song) = found {
+            self.alias = Some((uri, song));
+        }
+        found.or(Some(uri))
+    }
+
     fn start(&mut self, uri: Uri, position: u64, playing: bool, now: u64, out: &mut Outputs) {
         self.ending = Ending::No;
+        (self.idle_until, self.held) = (None, false);
         if self.next == Some(uri) {
             self.next = None;
         }
         let until = self.ready().then_some(now + START_LIMIT);
-        self.wanted = Some(Wanted { uri, position, playing, until });
+        self.wanted = Some(Wanted { uri, position, playing, until, was_next: false });
+        self.asked.truncate(MOST_NAMES - 1);
+        self.asked.push_front((uri, now));
         if !self.ready() {
             return;
         }
@@ -292,6 +429,34 @@ impl Brain {
             send(out, "play");
         } else {
             send_with(out, "play", "uri", uri.to_string());
+        }
+    }
+
+    /// Starts the song that follows, because Soloist does not do it.
+    fn go_on(&mut self, next: Uri, now: u64, out: &mut Outputs) {
+        self.start(next, 0, true, now, out);
+        if let Some(wanted) = &mut self.wanted {
+            wanted.was_next = true;
+        }
+    }
+
+    /// The song that is on its way was only the next one, and now something else is.
+    fn change_next(&mut self, next: Option<Uri>, now: u64, out: &mut Outputs) {
+        match (next, &mut self.wanted) {
+            // It is not asked for before the connection is back, or before Play.
+            (Some(next), Some(wanted)) if wanted.until.is_none() => wanted.uri = next,
+            (Some(next), _) => {
+                let playing = self.wanted.as_ref().is_none_or(|wanted| wanted.playing);
+                self.go_on(next, now, out);
+                if let Some(wanted) = &mut self.wanted {
+                    wanted.playing = playing;
+                }
+            }
+            (None, _) => {
+                self.wanted = None;
+                send(out, "pause");
+                self.finish(now, out);
+            }
         }
     }
 
@@ -308,12 +473,15 @@ impl Brain {
                 self.next = next;
             }
             Command::SetNext(next) if self.is_shared() => self.plan(next, out),
-            Command::SetNext(next) => {
-                self.next = next;
-                if self.ending == Ending::Prepared {
-                    self.ending = Ending::No;
+            Command::SetNext(next) => match self.wanted.as_ref().filter(|wanted| wanted.was_next) {
+                Some(wanted) if next == Some(wanted.uri) => {}
+                Some(_) => self.change_next(next, now, out),
+                None => {
+                    self.next = next;
+                    self.plan_again();
                 }
-            }
+            },
+            Command::Name { item, title, artist } => self.name(item, &title, &artist),
             Command::Activate => {
                 if self.ready() && !self.active {
                     send(out, "activate");
@@ -324,19 +492,38 @@ impl Brain {
             Command::Enqueue(uri) => self.enqueue(uri, out),
             Command::HoldAfterCurrent(hold) => {
                 self.hold = hold;
-                if self.ending == Ending::Prepared {
-                    self.ending = Ending::No;
+                if hold && self.wanted.as_ref().is_some_and(|wanted| wanted.was_next) {
+                    return self.change_next(None, now, out);
                 }
+                self.plan_again();
             }
             Command::Play => self.play(now, out),
             Command::Pause => match &mut self.wanted {
-                Some(wanted) => wanted.playing = false,
-                None => send(out, "pause"),
+                Some(wanted) => {
+                    wanted.playing = false;
+                    // What is heard now is not the wanted song, and that may never come.
+                    if self.intruder.is_some() {
+                        send(out, "pause");
+                    }
+                }
+                None => {
+                    (self.idle_until, self.held) = (None, self.ending == Ending::Prepared);
+                    send(out, "pause");
+                }
             },
             Command::Seek(position) => {
                 let position = position.as_millis() as u64;
+                let is_over = self.ending == Ending::Finished && !self.is_shared();
                 match &mut self.wanted {
                     Some(wanted) => wanted.position = position,
+                    // Soloist may have a song of its own there by now. The one that is over waits
+                    // for Play instead.
+                    None if is_over => {
+                        if let Some(uri) = self.song.as_ref().map(|song| song.uri).filter(|_| !self.foreign) {
+                            let (playing, until) = (false, None);
+                            self.wanted = Some(Wanted { uri, position, playing, until, was_next: false });
+                        }
+                    }
                     None => {
                         self.ending = Ending::No;
                         send_with(out, "seek", "position_ms", position);
@@ -350,20 +537,33 @@ impl Brain {
             // The process is restarted for this, which the worker does.
             Command::Tune(_) => {}
             Command::Stop => {
-                self.wanted = None;
-                self.next = None;
+                (self.wanted, self.next, self.idle_until) = (None, None, None);
                 self.ending = Ending::Finished;
                 send(out, "pause");
             }
         }
     }
 
+    /// What follows has changed just before the end. Once the song is over, only its time limit
+    /// is left to act on that.
+    fn plan_again(&mut self) {
+        if self.ending == Ending::Prepared && self.playing {
+            self.ending = Ending::No;
+        }
+    }
+
     fn play(&mut self, now: u64, out: &mut Outputs) {
         let asleep = self.is_asleep();
+        if std::mem::take(&mut self.held) {
+            self.late_at = now + LATE;
+        }
         if let Some(wanted) = self.wanted.take_if(|_| asleep) {
             self.start(wanted.uri, wanted.position, true, now, out);
         } else if let Some(wanted) = &mut self.wanted {
-            wanted.playing = true;
+            // The pause may have reached Soloist after the song had been asked for.
+            if !std::mem::replace(&mut wanted.playing, true) && wanted.until.is_some() && self.intruder.is_some() {
+                send_with(out, "play", "uri", wanted.uri.to_string());
+            }
         } else if self.ending == Ending::Finished {
             let again = self.song.as_ref().map(|song| song.uri);
             if let Some(uri) = self.next.or(again) {
@@ -376,9 +576,18 @@ impl Brain {
         }
     }
 
+    /// A song that does not start without a connection is not to blame. It is asked for again.
+    fn wait_for_connection(&mut self) {
+        self.idle_until = None;
+        if let Some(wanted) = &mut self.wanted {
+            wanted.until = None;
+        }
+    }
+
     fn lost(&mut self, process: bool, now: u64) {
         self.logged_in = None;
         self.active = false;
+        self.wait_for_connection();
         if !process {
             return;
         }
@@ -388,13 +597,13 @@ impl Brain {
         if self.shared.role == Role::Guest {
             // Spotify knows what the others hear. This song may be over by then.
             self.wanted = None;
-        } else if let Some(wanted) = &mut self.wanted {
-            wanted.until = None;
-        } else if let Some(song) = &self.song
+        } else if self.wanted.is_none()
+            && let Some(song) = &self.song
             && self.ending != Ending::Finished
             && !self.foreign
         {
-            self.wanted = Some(Wanted { uri: song.uri, position, playing: self.playing, until: None });
+            let (uri, playing) = (song.uri, self.playing);
+            self.wanted = Some(Wanted { uri, position, playing, until: None, was_next: false });
         }
         self.position = position;
         self.playing = false;
@@ -418,8 +627,8 @@ impl Brain {
                 self.hear_status(status, now, out);
             }
             "track_changed" => {
-                let same = |song: &Song| message["item"]["uri"].as_str() == Some(&*song.uri.to_string());
-                if self.song.as_ref().is_some_and(same) {
+                let uri = self.recognise(&message["item"]);
+                if uri.is_some() && uri == self.song.as_ref().map(|song| song.uri) {
                     self.repeat(now, out);
                 }
                 self.item(&message["item"], now, out);
@@ -435,6 +644,9 @@ impl Brain {
             }
             "queue_changed" => self.hear_queue(&message["upcoming"], out),
             "volume_changed" => self.hear_volume(&message["volume"], out),
+            // Only the last command can be meant, but nothing says so. If the song begins all
+            // the same, it was another one.
+            "error" if !self.is_shared() => self.doubt(None, now),
             "device_changed" => self.active = message["is_active"].as_bool().unwrap_or(self.active),
             _ => {}
         }
@@ -442,6 +654,9 @@ impl Brain {
 
     fn signed(&mut self, logged_in: bool, now: u64, out: &mut Outputs) {
         let before = self.logged_in.replace(logged_in);
+        if !logged_in {
+            self.wait_for_connection();
+        }
         if !logged_in || before == Some(true) {
             return;
         }
@@ -458,10 +673,11 @@ impl Brain {
     }
 
     fn item(&mut self, item: &Value, now: u64, out: &mut Outputs) {
-        let Some(uri) = item["uri"].as_str().and_then(|uri| uri.parse::<Uri>().ok()) else { return };
+        let Some(uri) = self.recognise(item) else { return };
         let length = item["decorations"]["playback"]["duration_ms"].as_u64().filter(|length| *length > 0);
         if self.is_asleep() {
-            if self.song.as_ref().is_some_and(|song| song.uri == uri) {
+            let is_stopped = self.ending == Ending::Finished && self.intruder == Some(uri);
+            if is_stopped || self.song.as_ref().is_some_and(|song| song.uri == uri) {
                 return;
             }
             self.wanted = None;
@@ -487,7 +703,11 @@ impl Brain {
             return self.follow(uri, length, now, out);
         }
         if self.wanted.is_some() {
-            return; // On the way to the wanted song.
+            // On the way to the wanted song, or not going there at all.
+            if !self.is_late_news(uri, now) && self.intruder != Some(uri) {
+                self.doubt(Some(uri), now);
+            }
+            return;
         }
         if self.ending == Ending::Finished {
             if self.intruder == Some(uri) {
@@ -508,6 +728,16 @@ impl Brain {
                 return self.begin(uri, length, now, out);
             }
         }
+        if !by_itself && self.is_unheard(now) && self.is_late_news(uri, now) {
+            return;
+        }
+        if !by_itself
+            && self.is_unheard(now)
+            && let Some(song) = self.song.as_ref().map(|song| song.uri)
+        {
+            self.intruder = Some(uri);
+            return self.give_up(song, now, out);
+        }
         if !by_itself {
             self.next = None;
             self.begin(uri, length, now, out);
@@ -516,7 +746,17 @@ impl Brain {
         }
         // Not what was planned, for example a similar song that Spotify picked.
         match self.follows() {
-            Some(next) => self.start(next, 0, true, now, out),
+            Some(next) => {
+                // Soloist has passed over it, so it does not wait there any more.
+                let was_waiting = self.queued.front() == Some(&next);
+                if was_waiting {
+                    self.queued.pop_front();
+                }
+                self.go_on(next, now, out);
+                if was_waiting {
+                    self.doubt(Some(uri), now);
+                }
+            }
             None => {
                 send(out, "pause");
                 self.finish(now, out);
@@ -545,6 +785,7 @@ impl Brain {
         self.foreign = false;
         self.ending = Ending::No;
         (self.position, self.position_at) = (0, now);
+        (self.begun_at, self.idle_until, self.held) = (now, None, false);
         tell(out, Event::Started(uri));
         tell_length(length, out);
         self.passed(uri, out);
@@ -583,6 +824,11 @@ impl Brain {
                 self.foreign = true;
             }
         }
+        if status != "idle" {
+            self.idle_until = None;
+        } else if self.wanted.is_none() && self.is_unheard(now) {
+            self.idle_until.get_or_insert(now + IDLE_LIMIT);
+        }
         let ended = status == "idle" && self.end().is_some_and(|end| end <= now + self.near_end());
         if playing != self.playing {
             (self.position, self.position_at) = (self.position(now), now);
@@ -590,7 +836,12 @@ impl Brain {
             self.report_position(now, out);
         }
         if ended && self.wanted.is_none() {
-            self.finish(now, out);
+            match self.follows() {
+                // It should go on, and maybe it does in a moment.
+                Some(_) if self.ending == Ending::Prepared => {}
+                Some(_) => (self.ending, self.late_at) = (Ending::Prepared, now + IDLE_LIMIT),
+                None => self.finish(now, out),
+            }
         }
     }
 

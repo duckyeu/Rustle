@@ -23,6 +23,7 @@ use crate::dialog::{self, Dialog};
 use crate::menu::Menu;
 use crate::queue::Repeat;
 use crate::theme::{self as t, Icon, bold, line, regular};
+use crate::update::Progress;
 use crate::whirl::{self, Show};
 use crate::{chooser, circle, flight, friends, lyrics, profile, settings, statistics};
 
@@ -533,6 +534,12 @@ fn top_bar(app: &mut App, ui: &mut Ui, rect: Rect, out: &mut Actions) {
     let label = if here { "Close settings (Ctrl+,)" } else { "Settings (Ctrl+,)" };
     if icon_button(ui, pos2(rect.right() - gear, y), 16.0, Icon::Tune, label, here) {
         out.push(Action::Toggle(View::Settings));
+    }
+    let waits = matches!(app.update, Progress::Ready(_)) && !here;
+    let dot = ui.ctx().animate_bool_responsive(Id::unique("new version"), waits);
+    if dot > 0.0 {
+        // A new version waits. The settings say more.
+        ui.painter().circle_filled(pos2(rect.right() - gear + 9.0, y - 9.0), 3.5 * dot, t::COPPER);
     }
     if app.account == Account::Online {
         friends::button(app, ui, pos2(rect.right() - gear - 22.0, y), out);

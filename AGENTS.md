@@ -27,8 +27,8 @@ longer than 32 KiB.
 5. **Never copy Spotify's look:** no logo, green, typeface, icons, screens or texts of theirs, also
    not from screenshots. Familiar places are welcome, familiar drawings are not.
 6. **Nothing about the listener goes to anybody but Spotify.** No telemetry, no AI services, no other
-   lyrics or translation services.
-7. **Commit or push only when the owner asks for it.** Much of the work may be uncommitted: never
+   lyrics or translation services. GitHub is only asked which version is the newest.
+7. **Commit, push or release only when the owner asks for it.** Much of the work may be uncommitted: never
    discard, stash or reset changes that you did not make.
 8. **No new crates and no updates without need.** Always build with `--offline`. In `Cargo.lock`,
    `gpu-allocator` has to stay on `windows 0.62`. `cargo update` may move it to the 0.61 that
@@ -95,15 +95,28 @@ Remove-Item Env:RUSTLE_SHOTS
 **Build and install** (the owner starts `dist\Rustle.exe`, also with Windows, so its path has to stay):
 
 ```powershell
-cargo build --release --offline -p rustle-app --target-dir target/release-app
+powershell -ExecutionPolicy Bypass -File tools\release.ps1 0.2.0 "Test" -DryRun   # the version in Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw 'not built, nothing installed' }
 Move-Item -Force dist\Rustle.exe target\Rustle-previous.exe
-Copy-Item target\release-app\release\rustle.exe dist\Rustle.exe
+Copy-Item target\release-app\upload\Rustle.exe dist\Rustle.exe
 ```
+
+The script runs all checks and keeps the name of the Windows user out of the program, which a plain `cargo build` does not.
 
 A running program can be renamed but not overwritten. If `target\Rustle-previous.exe` is in use, move
 the old one to another name. The owner gets the new version after closing Rustle and starting it again: say so. If the program
 is in use, do not close it for them.
+
+**Versions and releases.** The version is in the root `Cargo.toml` and nowhere else. Every installed Rustle fetches the
+newest release of `duckyeu/Rustle` on GitHub whose tag is `vX.Y.Z`. One script does everything: checks, build, installing,
+commit, tag, push, upload. **It publishes to the world, so only run it when the owner says so.** `-DryRun` stops before that.
+
+```
+powershell -ExecutionPolicy Bypass -File tools\release.ps1 0.3.0 "What is new, in a sentence."
+```
+
+**Clean up now and then.** `target` once grew to 50 GB, because old builds are never removed. Everything in it can be
+deleted except `Rustle-previous.exe`. The next build then takes minutes instead of one. Do not add more build folders.
 
 ## Where things are
 
@@ -115,7 +128,7 @@ is in use, do not close it for them.
 | `rustle-win` | Windows: tray, single instance, media keys, taskbar, speech, loudness meter (`ear.rs`), romanization (`latin.rs`), DPAPI (`secret.rs`), file picker, autostart. `hotkey.rs`, `jumplist.rs`: written, not connected |
 | `rustle-app` | The program `rustle.exe`: state, pages, demo, window tests |
 | `rustle-motion` | The maths of the DJ's wave (`swoosh`), of opening and closing (`whirl`), and springs |
-| `rustle-mark`, `rustle-avatars` | The app's mark and the 24 ready-made profile pictures, drawn in code |
+| `rustle-mark`, `rustle-avatars` | The app's mark (`rustle-app/build.rs` puts it into `rustle.exe`, where a pinned Rustle takes its icon from) and the 24 ready-made profile pictures, drawn in code |
 | `rustle-store` | Empty |
 
 `tools/account-check` is a workspace of its own that once asked whether Spotify unlocks songs.
@@ -126,8 +139,8 @@ Inside `rustle-app/src`:
 
 - **Start and state:** `main.rs`, `app.rs` (`App`, `Action`, `Msg`, `View`, `Page`) and `app/`:
   `booth` (the DJ at work), `words` (lyrics), `people` (following, who can see playlists), `face` (own
-  picture), `together`, `stats`, `shelf` (what the next start shows). Also `queue`, `dj` (local DJ and
-  the history), `discover` (mixes), `stats` (numbers), `settings`, `playback` (gets Soloist ready).
+  picture), `together`, `stats`, `shelf` (what the next start shows), `updates`. Also `queue`, `dj` (local DJ and
+  the history), `discover` (mixes), `stats` (numbers), `settings`, `playback` (gets Soloist ready), `update` (new versions from GitHub).
 - **Drawing:** `ui.rs` (frame, bars, library, player, DJ stage, shared helpers, and `page` + `header` for every playlist,
   album, search and artist; an artist's page has ten songs, all of them are in `Source::Songs`),
   `browse` (Home, Discover, Albums, cards), `lyrics`, `profile`, `circle` (lists of people, follow
@@ -178,6 +191,11 @@ appended to. Older files must stay readable: new fields get `#[serde(default)]`,
 - Alone, the app owns the queue. `Command::Load` starts a song and `SetNext` says what follows. Soloist can only
   append, so `brain.rs` hands the next song over 15 s before the end. If plans change after that, it
   steps in 200 ms before the end. To stop between two songs, it pauses 500 ms before the end.
+- **Soloist never says that a song cannot be played.** It goes on with one of its own. `brain.rs` recognises that (another
+  song instead of the wanted one, one that is left unheard, silence) and says `Problem::Unavailable`. `App::pass_over` then
+  takes only that song out of the queue. A song that Spotify plays from another release is known by title and artist
+  (`Command::Name`). After five misses in a row Rustle stops and says so. A pause
+  holds: what is skipped after it starts no music.
 - `brain.rs` is pure: messages and the time go in, commands and events come out. Test new behavior in
   `brain/tests.rs`. `tests/soloist.rs` runs the whole engine against `examples/fake_soloist.rs`.
 - Quality, loudness, equalizer and crossfade are read by Soloist only when it starts. So `Tune` restarts
@@ -191,6 +209,14 @@ appended to. Older files must stay readable: new fields get `#[serde(default)]`,
 
 - The DJ's voice does not come from Soloist: `speech.rs` plays it. `App::loudness` (`app/booth.rs`) says how loud, `boost`
   stops at the recording's own peak, and `ear.rs` learns the player's slider.
+
+### Updates
+
+`update.rs` asks GitHub with the `curl.exe` of Windows, 20 s after the start and then every six hours. It takes only a higher
+version, from this repository, with the right size and SHA-256. The new program must then draw a picture (`Rustle.exe --check
+X.Y.Z`, no window) before it takes the place of the old one, which is renamed to `Rustle.old.exe`. The next start uses it. Nothing
+restarts by itself. Demo, debug builds and everything below `target` never update. `--check` has to work in every release. Releases are not
+signed: whoever can publish in the repository can replace Rustle.
 
 ### Spotify
 
@@ -335,11 +361,14 @@ and `App::not_changed`, `demo::change`. Think of: refused, unclear, offline, pre
 
 Afterwards update [docs/DESIGN.md](docs/DESIGN.md) if a rule is new, and this file if the structure is.
 
-## Where it stands (1 January 2027)
+## Where it stands (2 January 2027)
 
-Everything in this file is built, passes the tests and is installed in `dist\Rustle.exe`. Nothing of it is committed since
-`6299e32`. The code was reviewed twice, and what was found is fixed. The owner has confirmed with the real account: signing in,
-playing, playlists, lyrics, radios and new releases.
+Version 0.2.0. Everything in this file is built, passes the tests and is installed in `dist\Rustle.exe`. `git status` says what is
+not committed. The code was reviewed several times, and what was found is fixed. The owner has confirmed with the real account:
+signing in, playing, playlists, lyrics, radios and new releases.
+
+**Never tried for real:** skipping songs that Spotify does not play (only against a fake Soloist), and an installed Rustle that
+fetches an update. `v0.2.0` is the first release that can update itself, so the one after it is the first try.
 
 **Not tried with the real account yet**, so look here first if the owner reports a problem: Spotify's DJ (songs, voice,
 loudness), pictures of profile and playlists, the profile page and those of others, following, followers, who can see

@@ -87,6 +87,23 @@ pub fn clock_at(moment: i64) -> i64 {
     }
 }
 
+/// The SHA-256 of some bytes, in small hexadecimal digits.
+pub fn sha256(bytes: &[u8]) -> Option<String> {
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+    // The bindings panic above this size.
+    u32::try_from(bytes.len()).ok()?;
+    let mut digest = [0_u8; 32];
+    // SAFETY: both buffers are passed together with their length. The handle stands for the
+    // algorithm itself and is always valid.
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut digest) };
+    status.is_ok().then(|| {
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    })
+}
+
 /// Whether the listener left animations on in the accessibility settings of Windows.
 pub fn animations_enabled() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -109,6 +126,14 @@ pub fn animations_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digests_are_the_known_ones() {
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(sha256(b"").as_deref(), Some(empty));
+        assert_eq!(sha256(b"abc").as_deref(), Some(abc));
+    }
 
     #[test]
     fn the_clock_agrees_with_the_taskbar() {

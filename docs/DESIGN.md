@@ -202,6 +202,17 @@ the button. Pressing again halfway turns the whole scene around.
   that are still on their way. Nothing of it is there for the next one who signs in. Only the
   music goes on, because it comes from the player, which has a key of its own.
 
+- A song that Spotify does not play is skipped. A message names it for a moment, and everything else in the
+  queue stays in its place. What is shown is always what plays. After five such songs in a row Rustle stops
+  and says so, because then the songs are hardly the reason.
+
+## New versions
+
+- Rustle fetches new versions by itself and never asks. Music goes on, and nothing closes or restarts by
+  itself: the next start uses the new version.
+- One message says so once, and a small copper dot stays on the settings button. The settings show the version,
+  how far it is, "Restart now", and a switch for all of it.
+
 ## Profile and picture
 
 - The picture at the top right is always there once somebody has signed in, and leads to

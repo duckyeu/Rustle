@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ use crate::figures::Sheet;
 use crate::queue::{Queue, Repeat};
 use crate::settings::Settings;
 use crate::stats::Period;
+use crate::update::{self, Progress, Version};
 use crate::whirl::Show;
 use crate::{demo, discover, playback};
 
@@ -38,6 +40,7 @@ mod people;
 mod shelf;
 mod stats;
 mod together;
+mod updates;
 mod words;
 
 pub use booth::Dj;
@@ -48,6 +51,10 @@ pub use stats::{MOST_PLAYED, Stats, top_songs};
 pub use together::{Busy, Party};
 pub use words::{Latin, Meaning, Translating, Words};
 
+/// After this many songs in a row that did not play, the songs are hardly the reason.
+const MOST_MISSES: usize = 5;
+/// A song that was heard for this long did play.
+const PLAYED: Duration = Duration::from_secs(3);
 /// More textures than fit on screen by far, yet little enough memory.
 const MOST_COVERS: usize = 400;
 /// Seconds until the first try to connect again. Each later one waits twice as long, up to
@@ -73,6 +80,8 @@ pub enum Msg {
     /// Getting the player ready did not work, or takes a while.
     Playback(Arc<str>),
     System(SystemEvent),
+    /// How far looking for a new version of Rustle has come.
+    Update(Progress),
     /// The DJ is done with the line of this number.
     Spoken(u32),
     /// Lyrics in Latin letters, line by line.
@@ -189,6 +198,12 @@ pub enum Action {
     TuneNow,
     Animations(bool),
     Autostart(bool),
+    /// Whether new versions of Rustle are fetched without asking.
+    Updates(bool),
+    /// Looks for a new version now.
+    Update,
+    /// Closes Rustle and starts it again, as the new version.
+    Restart,
     /// Likes a song, or takes the like back.
     Like(Track),
     /// Follows somebody, or no longer does.
@@ -314,6 +329,19 @@ pub struct App {
     noted: bool,
     /// Asked for, and not started yet.
     pub loading: Option<Uri>,
+    /// Songs that Spotify would not play since Rustle was started. Lists leave them out, but
+    /// the listener may try one again.
+    refused: HashSet<Uri>,
+    /// The songs in a row that did not play until now.
+    missed: Vec<Uri>,
+    /// The queue before the first of them, at that song, in case the songs are not to blame.
+    before_misses: Option<Queue>,
+    /// The first of the songs that Rustle has given a second chance.
+    tried_again: Option<Uri>,
+    /// The music stopped because of that, so the player has nothing to go on with.
+    is_stuck: bool,
+    /// The listener has paused, so a song that is skipped starts no other one.
+    paused: bool,
     /// Songs that came from outside, once their names are known. `None` while they are not.
     named: HashMap<Uri, Option<Track>>,
     /// Plays already, but its name is not known yet.
@@ -366,6 +394,15 @@ pub struct App {
     pub plays: HashMap<Uri, u64>,
     pub settings: Settings,
     pub autostart: bool,
+    pub update: Progress,
+    /// The new version that the next start will use.
+    waiting_version: Option<Version>,
+    /// When to look for one again.
+    look_at: Option<Instant>,
+    /// Where Rustle is installed, if it can be replaced there.
+    program: Option<PathBuf>,
+    /// Whether Rustle starts again once it has ended. `main` reads it.
+    pub restarts: Arc<AtomicBool>,
     /// Whose library this is, and what everybody can see about that person.
     pub profile: Option<Profile>,
     pub face: Face,
@@ -432,6 +469,8 @@ impl App {
         let settings = if is_demo { Settings::default() } else { Settings::load(&folder) };
         let shelf = if is_demo { Shelf::default() } else { Shelf::load(&folder) };
         let program = std::env::current_exe().ok().filter(|_| !is_demo);
+        let installed = updates::program(is_demo);
+        installed.iter().for_each(|program| update::clean_up(program.clone()));
         let mut app = Self {
             account: Account::Connecting,
             playlists: shelf.playlists.clone(),
@@ -446,6 +485,12 @@ impl App {
             listened: Duration::ZERO,
             noted: true,
             loading: None,
+            refused: HashSet::new(),
+            missed: Vec::new(),
+            before_misses: None,
+            tried_again: None,
+            is_stuck: false,
+            paused: false,
             named: HashMap::new(),
             foreign: None,
             party: Party::default(),
@@ -485,6 +530,11 @@ impl App {
             settings,
             region: if is_demo { "de-DE".into() } else { rustle_win::language() },
             autostart: program.is_some_and(|exe| rustle_win::autostart::is_enabled(&exe).unwrap_or(false)),
+            update: Progress::default(),
+            waiting_version: None,
+            look_at: Some(Instant::now() + update::FIRST_LOOK),
+            program: installed,
+            restarts: Arc::default(),
             profile: shelf.profile.clone(),
             face: Face::new(shelf.swap.clone()),
             people: People::new(shelf.profile.as_ref(), &shelf.private),
@@ -632,6 +682,7 @@ impl App {
                 Msg::Stage(stage) => self.stage(stage),
                 Msg::Playback(text) => self.notice = Some(text),
                 Msg::System(event) => system.push(event),
+                Msg::Update(progress) => self.updating(progress),
                 Msg::Spoken(turn) => self.spoken(turn),
                 // Another song may be playing by now.
                 Msg::Latin(song, lines) if self.words.as_ref().is_some_and(|(shown, _)| *shown == song) => {
@@ -671,6 +722,7 @@ impl App {
         self.keep_profile();
         self.keep_people();
         self.keep_talking();
+        self.keep_updated();
         system
     }
 
@@ -762,6 +814,7 @@ impl App {
         self.pages.clear();
         self.liked.clear();
         self.removed.clear();
+        self.refused.clear();
         (self.words, self.dialog, self.albums) = (None, None, None);
         (self.profile, self.face, self.chooser) = (None, Face::default(), None);
         (self.growing, self.play_when_ready) = (None, None);
@@ -879,7 +932,11 @@ impl App {
             self.liked.extend(songs.iter().map(|song| song.uri));
         }
         if self.growing.as_ref() == Some(&source) {
-            self.queue.extend(songs.clone());
+            let more = self.playable(songs.clone(), None);
+            if let Some(before) = &mut self.before_misses {
+                before.extend(more.clone());
+            }
+            self.queue.extend(more);
             self.announce_next();
         }
         let page = self.pages.entry(source.clone()).or_default();
@@ -933,7 +990,9 @@ impl App {
             }
             return;
         }
+        let tracks = self.playable(tracks, start);
         let start = if self.queue.shuffle { start } else { start.or(Some(0)) };
+        self.missed.clear();
         self.dj_off();
         self.skipped();
         self.growing = is_growing.then(|| source.clone());
@@ -948,6 +1007,18 @@ impl App {
         if let Some(track) = self.queue.play(tracks, start, seed()) {
             self.load(&track);
         }
+    }
+
+    /// Marks the songs that Spotify has refused, so that the list does not stop at them again.
+    /// The one that the listener picked gets another chance, and so do all if nothing is left.
+    fn playable(&mut self, mut tracks: Vec<Track>, picked: Option<usize>) -> Vec<Track> {
+        if let Some(track) = picked.and_then(|picked| tracks.get(picked)) {
+            self.refused.remove(&track.uri);
+        }
+        if tracks.iter().any(|track| track.playable && !self.refused.contains(&track.uri)) {
+            tracks.iter_mut().for_each(|track| track.playable &= !self.refused.contains(&track.uri));
+        }
+        tracks
     }
 
     /// Writes down what the next start shows first, if anything about it is new.
@@ -1377,7 +1448,10 @@ impl App {
         match event {
             Event::Ready(_) => self.notice = None,
             Event::Started(uri) => self.started(uri),
-            Event::Position { position, playing } => self.mark(position, playing),
+            Event::Position { position, playing } => {
+                self.paused &= !playing;
+                self.mark(position, playing);
+            }
             Event::Finished(_) => {
                 self.remember(false);
                 self.mark(Duration::ZERO, false);
@@ -1398,7 +1472,10 @@ impl App {
     }
 
     fn started(&mut self, uri: Uri) {
-        (self.notice, self.foreign) = (None, None);
+        (self.notice, self.foreign, self.is_stuck) = (None, None, false);
+        if self.heard() >= PLAYED {
+            self.missed.clear();
+        }
         let is_current = self.queue.current().is_some_and(|track| track.uri == uri);
         let is_next = !self.is_guest() && self.queue.next().is_some_and(|track| track.uri == uri);
         let is_asked = self.loading.take() == Some(uri) && is_current;
@@ -1498,7 +1575,16 @@ impl App {
 
     /// What Rustle plays next. A guest leaves that to the others.
     fn announce_next(&self) {
+        self.introduce(self.queue.next());
         self.command(Command::SetNext(self.following().filter(|_| !self.is_guest())));
+    }
+
+    /// Tells the player what a song is called, in case Spotify plays it from another release.
+    fn introduce(&self, track: Option<&Track>) {
+        if let Some(track) = track {
+            let artist = track.artists.first().map_or_else(|| "".into(), |artist| artist.name.clone());
+            self.command(Command::Name { item: track.uri, title: track.name.clone(), artist });
+        }
     }
 
     fn stage(&mut self, stage: Stage) {
@@ -1519,19 +1605,7 @@ impl App {
 
     fn problem(&mut self, problem: Problem) {
         let text: Arc<str> = match problem {
-            Problem::Unavailable(_) => {
-                // Try the next one, but do not run through a whole list that is unavailable.
-                let first_time = self.notice.is_none();
-                self.notice = Some("Spotify could not play that song.".into());
-                if first_time {
-                    match self.queue.advance(true) {
-                        Some(next) => self.load(&next),
-                        None if self.dj.on => self.next_set(false),
-                        None => {}
-                    }
-                }
-                return;
-            }
+            Problem::Unavailable(song) => return self.pass_over(song),
             Problem::NeedsSetup => "Playback is not set up yet. Run rustle-playback-check.exe once.".into(),
             Problem::NeedsUpdate => {
                 self.engine = None;
@@ -1550,12 +1624,92 @@ impl App {
         self.notice = Some(text);
     }
 
+    /// Spotify does not play this song: leaves it out and goes on with the one after it. The
+    /// rest of the queue stays as it is.
+    fn pass_over(&mut self, song: Uri) {
+        let is_current = self.queue.current().is_some_and(|track| track.uri == song);
+        let is_next = self.queue.next().is_some_and(|track| track.uri == song);
+        // The listener may have chosen another one in the meantime.
+        if self.loading.is_some_and(|loading| loading != song) || !is_current && !is_next {
+            return;
+        }
+        if self.is_guest() {
+            return self.say("Spotify could not play that song");
+        }
+        if self.heard() >= PLAYED {
+            self.missed.clear();
+        }
+        if self.missed.is_empty() {
+            let mut before = self.queue.clone();
+            if !is_current {
+                before.advance(false);
+            }
+            self.before_misses = Some(before);
+        }
+        self.missed.push(song);
+        if is_current {
+            self.noted = true;
+        } else {
+            self.over(); // The song before it has played to its end.
+        }
+        let name = self.track(song).map(|track| track.name.clone());
+        self.refused.insert(song);
+        self.queue.refuse(song);
+        self.loading = None;
+        if self.missed.len() >= MOST_MISSES {
+            self.give_back();
+            self.fall_silent();
+            self.notice =
+                Some("Spotify did not play the last songs, so Rustle has stopped. Press Play to go on.".into());
+            return;
+        }
+        match name {
+            Some(name) => self.say(format!("Skipped {name}, because Spotify cannot play it now")),
+            None => self.say("Skipped a song that Spotify cannot play now"),
+        }
+        if self.dj.decides() {
+            return; // What he says or brings next goes on by itself.
+        }
+        match self.queue.advance(true).filter(|next| next.uri != song) {
+            // Play begins with the one that is shown now.
+            Some(_) if self.paused => self.fall_silent(),
+            Some(next) => self.load(&next),
+            None if self.dj.on => {
+                // Spotify's player may be playing something of its own by now.
+                self.command(Command::Pause);
+                self.next_set(false);
+            }
+            None => self.fall_silent(),
+        }
+    }
+
+    /// So many songs in a row are hardly to blame. They get their places back and are tried once
+    /// more when the listener presses Play. If that does not help either, they are left out.
+    fn give_back(&mut self) {
+        let missed = std::mem::take(&mut self.missed);
+        let first = missed.first().copied();
+        if let Some(before) = self.before_misses.take().filter(|_| first != self.tried_again) {
+            self.refused.retain(|song| !missed.contains(song));
+            (self.queue, self.tried_again) = (before, first);
+        }
+    }
+
+    /// Nothing is left to play. Without this, the player would go on with songs of its own.
+    fn fall_silent(&mut self) {
+        self.command(Command::Stop);
+        self.mark(Duration::ZERO, false);
+        self.is_stuck = true;
+    }
+
     fn load(&mut self, track: &Track) {
+        (self.is_stuck, self.paused) = (false, false);
         self.song_from = 1.0;
         self.mark(Duration::ZERO, false);
         (self.listened, self.noted, self.foreign) = (Duration::ZERO, false, None);
         self.loading = Some(track.uri);
         let next = self.following();
+        self.introduce(self.queue.next());
+        self.introduce(Some(track));
         self.command(Command::Load { item: track.uri, position: Duration::ZERO, playing: true, next });
         if self.engine.is_none() && self.notice.is_none() {
             self.notice = Some("The player is still starting. Try again in a moment.".into());
@@ -1579,6 +1733,7 @@ impl App {
     pub fn come_back(&mut self) {
         self.show = if self.reduced { Show::Over } else { Show::Coming(0.0) };
         self.is_away = false;
+        self.restarts.store(false, Ordering::Relaxed);
         self.start_player();
     }
 
@@ -1618,6 +1773,11 @@ impl App {
         if matches!(action, Action::PlayPause | Action::Next | Action::Previous | Action::Jump(_)) {
             // The listener does not wait any more for the list that was to play next.
             self.play_when_ready = None;
+            self.missed.clear();
+        }
+        if matches!(action, Action::Add(_) | Action::RemoveAdded(_) | Action::Shuffle | Action::Repeat) {
+            // An older queue must not undo what the listener does to it now.
+            self.before_misses = None;
         }
         match action {
             Action::Open(view) => {
@@ -1884,6 +2044,13 @@ impl App {
                 (self.settings.tuning, self.tuning) = (Some(tuning), Tuned::Changed);
                 self.save_soon();
             }
+            Action::Updates(on) => {
+                self.settings.updates = on;
+                self.look_at = Some(Instant::now());
+                self.save_soon();
+            }
+            Action::Update => self.look_for_update(),
+            Action::Restart => self.restart(),
             Action::TuneNow if self.is_shared() => {}
             Action::TuneNow => self.retune(),
             Action::Animations(on) => {
@@ -1991,9 +2158,17 @@ impl App {
         if self.dj.is_talking() {
             return self.hold_dj();
         }
+        self.paused = self.playing;
         if self.playing {
             self.mark(self.position(), false);
             self.command(Command::Pause);
+        } else if self.is_stuck {
+            self.notice = None;
+            let here = self.queue.current().cloned();
+            let again = here.clone().filter(|track| !self.refused.contains(&track.uri));
+            if let Some(track) = again.or_else(|| self.queue.advance(true)).or(here) {
+                self.load(&track);
+            }
         } else if self.queue.current().is_some() {
             self.command(Command::Play);
         } else if let Some(track) = self.queue.advance(true) {
@@ -2264,6 +2439,133 @@ mod tests {
         app.act(Action::PlayPage(source, None), 0.0, 0.8);
         assert_eq!(said(&app), NOTHING_TO_PLAY);
         assert_eq!(app.queue.current().map(|song| song.uri), Some(playing));
+    }
+
+    fn refuse(app: &mut App, song: Uri) {
+        app.event(Event::Problem(Problem::Unavailable(song)));
+    }
+
+    /// The songs that play now and next, by their numbers in the demo.
+    fn order(app: &App, songs: &[Track]) -> Vec<usize> {
+        let all = app.queue.current().into_iter().chain(app.queue.upcoming());
+        all.map(|track| songs.iter().position(|song| song.uri == track.uri).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_song_that_does_not_play_is_left_out_and_the_queue_stays() {
+        let mut app = waiting();
+        let source = on_its_way(&mut app);
+        let songs = songs(0..8);
+        app.news(News::Songs(source.clone(), songs.clone()));
+        app.news(News::Complete(source.clone()));
+        app.act(Action::PlayPage(source.clone(), Some(1)), 0.0, 0.8);
+        app.event(Event::Started(songs[1].uri));
+        // The next one is refused at the end of the song before it.
+        refuse(&mut app, songs[2].uri);
+        assert_eq!(order(&app, &songs), [3, 4, 5, 6, 7]);
+        assert_eq!(app.loading, Some(songs[3].uri));
+        assert!(said(&app).starts_with("Skipped ") && said(&app).contains(&*songs[2].name));
+        assert!(app.notice.is_none(), "{:?}", app.notice);
+        // And one that began for a moment.
+        app.event(Event::Started(songs[3].uri));
+        refuse(&mut app, songs[3].uri);
+        assert_eq!(order(&app, &songs), [4, 5, 6, 7]);
+        // Late news about a song that nobody waits for changes nothing.
+        refuse(&mut app, songs[2].uri);
+        assert_eq!((order(&app, &songs), app.loading), (vec![4, 5, 6, 7], Some(songs[4].uri)));
+
+        // The same list leaves them out from now on, unless the listener picks one.
+        app.act(Action::PlayPage(source.clone(), Some(0)), 0.0, 0.8);
+        assert_eq!(order(&app, &songs), [0, 1, 4, 5, 6, 7]);
+        app.act(Action::PlayPage(source, Some(2)), 0.0, 0.8);
+        assert_eq!(order(&app, &songs), [2, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_pause_outlives_a_song_that_is_skipped() {
+        let mut app = waiting();
+        let source = on_its_way(&mut app);
+        let songs = songs(0..5);
+        app.news(News::Songs(source.clone(), songs.clone()));
+        app.act(Action::PlayPage(source, Some(0)), 0.0, 0.8);
+        app.event(Event::Started(songs[0].uri));
+        // While the next one does not begin, the listener pauses.
+        app.play_pause();
+        refuse(&mut app, songs[1].uri);
+        assert_eq!(order(&app, &songs), [2, 3, 4]);
+        assert!(app.loading.is_none() && !app.playing);
+        app.play_pause();
+        assert_eq!(app.loading, Some(songs[2].uri));
+        app.event(Event::Started(songs[2].uri));
+        refuse(&mut app, songs[2].uri);
+        assert_eq!(app.loading, Some(songs[3].uri), "that pause is over");
+    }
+
+    #[test]
+    fn rustle_stops_when_nothing_plays_any_more() {
+        let mut app = waiting();
+        let source = on_its_way(&mut app);
+        let songs = songs(0..12);
+        app.news(News::Songs(source.clone(), songs.clone()));
+        app.act(Action::PlayPage(source, Some(0)), 0.0, 0.8);
+        for is_second in [false, true] {
+            for song in &songs[..MOST_MISSES] {
+                assert!(app.loading == Some(song.uri) && !app.is_stuck, "second time: {is_second}");
+                refuse(&mut app, song.uri);
+            }
+            assert!(app.is_stuck && app.loading.is_none() && !app.playing);
+            assert!(app.notice.as_ref().is_some_and(|notice| notice.contains("has stopped")));
+            if !is_second {
+                // Maybe Spotify was not well, so nothing is lost.
+                assert_eq!(order(&app, &songs), (0..12).collect::<Vec<_>>());
+            }
+            app.play_pause();
+        }
+        assert_eq!(app.loading, Some(songs[MOST_MISSES].uri), "then it goes on with the next one");
+
+        // A song that plays in between shows that it is not Spotify as a whole.
+        for song in &songs[5..11] {
+            refuse(&mut app, song.uri);
+            let next = app.loading.unwrap();
+            app.event(Event::Started(next));
+            app.listened = PLAYED;
+        }
+        assert!(!app.is_stuck);
+        refuse(&mut app, songs[11].uri);
+        assert!(app.is_stuck && app.notice.is_none(), "the list is over");
+    }
+
+    #[test]
+    fn a_refused_song_does_not_start_music_under_the_dj() {
+        let mut app = waiting();
+        let source = on_its_way(&mut app);
+        let songs = songs(0..4);
+        app.news(News::Songs(source.clone(), songs.clone()));
+        app.act(Action::PlayPage(source, Some(0)), 0.0, 0.8);
+        (app.dj.on, app.dj.waiting) = (true, true);
+        refuse(&mut app, songs[0].uri);
+        assert!(app.loading.is_none() && !app.is_stuck);
+        assert_eq!(app.queue.upcoming().len(), 3, "nothing has moved on");
+    }
+
+    #[test]
+    fn a_new_version_waits_for_the_next_start() {
+        let mut app = app();
+        let version = Version::parse("9.0.0").unwrap();
+        app.updating(Progress::Loading(version));
+        app.updating(Progress::Ready(version));
+        assert_eq!(said(&app), "Rustle 9.0.0 is ready for the next start");
+        for later in [Progress::Newest, Progress::Failed("No.".into())] {
+            app.updating(later);
+            assert_eq!(app.update, Progress::Ready(version), "it still waits");
+        }
+        // Coming back to the window takes the restart back.
+        app.act(Action::Restart, 0.0, 0.8);
+        assert!(app.restarts.load(Ordering::Relaxed));
+        app.come_back();
+        assert!(!app.restarts.load(Ordering::Relaxed));
+        // The demo and builds of developers never replace themselves.
+        assert!(app.program.is_none() && updates::program(false).is_none());
     }
 
     #[test]

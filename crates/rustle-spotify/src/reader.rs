@@ -822,11 +822,25 @@ async fn songs_in_turn(session: &Session, source: &Source, songs: &[Uri], sink: 
     Ok(())
 }
 
+/// Where the account is at home. Spotify says so a moment after the sign-in, and the first
+/// lists are asked for before that. Without it, no song would be known to be locked.
+async fn country(session: &Session) -> String {
+    const LOOKS: u32 = 30;
+    for _ in 0..LOOKS {
+        let country = session.country();
+        if !country.is_empty() || session.is_invalid() {
+            return country;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    String::new()
+}
+
 pub async fn tracks(session: &Session, uris: &[Uri]) -> Answer<Vec<rustle_core::Track>> {
     if uris.is_empty() {
         return Ok(Vec::new());
     }
-    let country = session.country();
+    let country = country(session).await;
     let found: Vec<wire::Track> = details(session, ExtensionKind::TRACK_V4, uris).await?;
     Ok(found.iter().filter_map(|track| convert::track(track, &country)).collect())
 }

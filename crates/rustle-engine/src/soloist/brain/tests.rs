@@ -587,3 +587,331 @@ fn the_music_of_a_host_survives_a_crash() {
     t.feed(Input::Do(Command::SetNext(Some(song('b')))));
     assert_eq!(t.sent(), ["seek", "add_to_queue b"]);
 }
+
+/// The same song under another address, as Spotify calls it in `track_changed`.
+fn called(letter: char, title: &str, artist: &str) -> Value {
+    json!({ "uri": song(letter).to_string(), "decorations": {
+        "identity": { "name": title },
+        "creators": [{ "entity": { "decorations": { "identity": { "name": artist } } } }],
+        "playback": { "duration_ms": LENGTH },
+    } })
+}
+
+fn unavailable(letter: char) -> Event {
+    Event::Problem(Problem::Unavailable(song(letter)))
+}
+
+#[test]
+fn a_song_that_spotify_replaces_is_given_up_soon() {
+    let mut t = Table::started('a', None);
+    t.wait(30_000);
+    t.load(song('b'), Some(song('c')));
+    t.plays(song('x'));
+    t.wait(STRAY_LIMIT - 1);
+    assert_eq!(t.told(), [], "it may be late news");
+    t.wait(1);
+    assert_eq!(t.told(), [unavailable('b')], "and the strange song was nobody's choice");
+    t.sent();
+    // The app goes on with the next one, while the strange song is still reported.
+    t.load(song('c'), None);
+    assert_eq!(t.sent(), ["play c"]);
+    t.plays(song('x'));
+    t.wait(STRAY_LIMIT + 1_000);
+    assert_eq!(t.told(), [], "that is the same old news");
+    t.plays(song('c'));
+    assert_eq!(t.told(), [Event::Started(song('c'))]);
+}
+
+#[test]
+fn a_song_that_soloist_passes_over_is_asked_for_by_name_and_then_given_up() {
+    let mut t = Table::started('a', Some('b'));
+    t.wait(LENGTH - 100);
+    assert_eq!(t.sent(), ["add_to_queue b"]);
+    t.wait(100);
+    t.plays(song('x'));
+    assert_eq!(t.sent(), ["play b"], "it does not wait in the queue any more");
+    t.wait(STRAY_LIMIT);
+    assert_eq!(t.told(), [unavailable('b')]);
+    // From here on everything is as before: the next songs follow without a gap.
+    t.load(song('c'), Some(song('d')));
+    t.plays(song('c'));
+    t.sent();
+    t.wait(LENGTH - 100);
+    assert_eq!(t.sent(), ["add_to_queue d"]);
+}
+
+#[test]
+fn a_song_that_begins_and_is_left_at_once_did_not_play() {
+    let mut t = Table::new();
+    t.load(song('b'), Some(song('c')));
+    t.hear(json!({ "type": "track_changed", "item": called('b', "B", "Somebody") }));
+    t.hear(json!({ "type": "playback_changed", "status": "buffering" }));
+    t.wait(1_500);
+    t.plays(song('x'));
+    assert_eq!(t.told(), [Event::Started(song('b')), unavailable('b')]);
+    // Nobody says what to play instead. Then there is silence and not the strange song.
+    t.sent();
+    t.hear(json!({ "type": "playback_changed", "status": "buffering" }));
+    t.hear(json!({ "type": "playback_changed", "status": "playing" }));
+    assert_eq!((t.sent(), t.told()), (vec!["pause".to_owned()], vec![]));
+
+    // After some seconds of music, it is a choice made on a phone.
+    let mut t = Table::started('a', None);
+    t.wait(HEARD);
+    t.plays(song('p'));
+    assert_eq!(t.told(), [Event::Started(song('p'))]);
+}
+
+#[test]
+fn a_song_that_begins_but_stays_silent_is_given_up() {
+    for recovers in [true, false] {
+        let mut t = Table::new();
+        t.load(song('b'), None);
+        t.hear(json!({ "type": "track_changed", "item": called('b', "B", "Somebody") }));
+        t.hear(json!({ "type": "playback_changed", "status": "idle" }));
+        t.wait(1_000);
+        if recovers {
+            t.hear(json!({ "type": "playback_changed", "status": "playing" }));
+        }
+        t.wait(IDLE_LIMIT);
+        let expected = if recovers { vec![] } else { vec![unavailable('b')] };
+        assert_eq!(t.told()[1..], expected);
+    }
+    // A pause is not silence.
+    let mut t = Table::started('a', None);
+    t.feed(Input::Do(Command::Pause));
+    t.paused();
+    t.wait(60_000);
+    assert_eq!(t.told(), []);
+}
+
+#[test]
+fn the_music_goes_on_when_soloist_forgets_the_next_song() {
+    for says_idle in [true, false] {
+        let mut t = Table::started('a', Some('b'));
+        t.wait(LENGTH);
+        t.sent();
+        if says_idle {
+            t.hear(json!({ "type": "playback_changed", "status": "idle" }));
+        }
+        t.wait(LATE);
+        assert_eq!((t.sent(), t.told()), (vec!["skip_next".to_owned(), "play".into()], vec![]));
+        t.wait(START_LIMIT);
+        assert_eq!(t.told(), [unavailable('b')]);
+        // It does not keep its place in the queue, where it would hold up the songs after it.
+        t.load(song('c'), Some(song('d')));
+        t.plays(song('c'));
+        t.sent();
+        t.wait(LENGTH - 100);
+        assert_eq!(t.sent(), ["add_to_queue d"]);
+    }
+}
+
+#[test]
+fn an_error_makes_rustle_wait_less_but_proves_nothing() {
+    let error = json!({ "type": "error", "message": "no" });
+    let mut t = Table::new();
+    t.hear(error.clone());
+    t.load(song('b'), None);
+    t.hear(error.clone());
+    t.wait(1_000);
+    t.plays(song('b'));
+    t.hear(error.clone());
+    t.wait(STRAY_LIMIT);
+    assert_eq!(t.told(), [Event::Started(song('b'))]);
+    t.load(song('c'), None);
+    t.hear(error);
+    t.wait(STRAY_LIMIT);
+    assert_eq!(t.told(), [unavailable('c')]);
+}
+
+#[test]
+fn the_same_song_from_another_release_is_the_right_one() {
+    let name = |item, title: &str| Command::Name { item: song(item), title: title.into(), artist: "Somebody".into() };
+    let mut t = Table::new();
+    t.feed(Input::Do(name('b', "Paper Lanterns")));
+    t.feed(Input::Do(name('c', "Low Tide")));
+    t.load(song('b'), Some(song('c')));
+    let other = called('o', "Paper lanterns", "Somebody");
+    t.hear(json!({ "type": "track_changed", "item": other }));
+    t.hear(json!({ "type": "playback_changed", "status": "playing" }));
+    t.at(0, 1.0);
+    // It is mentioned again and again under that address.
+    t.hear(json!({ "type": "playback_state", "status": "playing", "item": other }));
+    assert_eq!(t.told(), [Event::Started(song('b'))]);
+    t.wait(LENGTH);
+    t.hear(json!({ "type": "track_changed", "item": called('p', "Low Tide", "Somebody") }));
+    assert_eq!(t.told(), [Event::Started(song('c'))], "also if it follows by itself");
+    // The same title by somebody else is another song.
+    t.load(song('b'), None);
+    t.hear(json!({ "type": "track_changed", "item": called('q', "Paper Lanterns", "Nobody") }));
+    t.wait(STRAY_LIMIT);
+    assert_eq!(t.told(), [unavailable('b')]);
+}
+
+#[test]
+fn skipping_quickly_condemns_no_song() {
+    let mut t = Table::started('a', None);
+    t.wait(30_000);
+    for letter in ['b', 'c', 'b'] {
+        t.load(song(letter), None);
+    }
+    // Soloist reports every one of them, a little late.
+    for letter in ['b', 'c', 'b'] {
+        t.plays(song(letter));
+    }
+    t.wait(START_LIMIT);
+    assert_eq!(t.told(), [Event::Started(song('b'))]);
+    for letter in ['c', 'd', 'e'] {
+        t.load(song(letter), None);
+    }
+    t.plays(song('c'));
+    t.plays(song('d'));
+    t.wait(START_LIMIT - 1);
+    t.plays(song('e'));
+    assert_eq!(t.told(), [Event::Started(song('e'))], "the full time is left for it");
+}
+
+#[test]
+fn another_plan_counts_while_the_next_song_is_on_its_way() {
+    let waiting = || {
+        let mut t = Table::started('a', Some('b'));
+        t.wait(LENGTH);
+        t.plays(song('x'));
+        t.sent();
+        t
+    };
+    let mut t = waiting();
+    t.feed(Input::Do(Command::SetNext(Some(song('b')))));
+    assert_eq!(t.sent(), Vec::<String>::new(), "nothing has changed");
+    t.feed(Input::Do(Command::SetNext(Some(song('d')))));
+    assert_eq!(t.sent(), ["play d"]);
+    t.plays(song('b'));
+    t.plays(song('d'));
+    assert_eq!(t.told(), [Event::Started(song('d'))]);
+
+    for command in [Command::SetNext(None), Command::HoldAfterCurrent(true)] {
+        let mut t = waiting();
+        t.feed(Input::Do(command));
+        assert_eq!((t.sent(), t.told()), (vec!["pause".to_owned()], vec![Event::Finished(song('a'))]));
+    }
+}
+
+#[test]
+fn a_lost_connection_is_not_the_fault_of_the_song() {
+    let out = json!({ "type": "auth_state", "logged_in": false, "is_active": false });
+    for lost in [Input::Heard(out), Input::Lost { process: false }] {
+        let mut t = Table::new();
+        t.load(song('b'), None);
+        t.feed(lost);
+        t.wait(60_000);
+        t.sent();
+        t.hear(json!({ "type": "auth_state", "logged_in": true, "is_active": true }));
+        assert!(t.sent().contains(&"play b".to_owned()));
+        assert!(!t.told().contains(&unavailable('b')));
+    }
+}
+
+#[test]
+fn seeking_after_the_end_does_not_let_a_strange_song_in() {
+    let mut t = Table::started('a', None);
+    t.wait(LENGTH);
+    t.paused();
+    t.plays(song('x'));
+    t.wait(60_000);
+    t.sent();
+    t.told();
+    t.feed(Input::Do(Command::Seek(Duration::from_secs(20))));
+    t.hear(json!({ "type": "playback_state", "status": "paused", "item": called('x', "X", "Nobody") }));
+    assert_eq!((t.sent(), t.told()), (vec![], vec![]));
+    t.feed(Input::Do(Command::Play));
+    assert_eq!(t.sent(), ["play a"]);
+    t.plays(song('a'));
+    assert_eq!(t.sent(), ["seek"]);
+}
+
+#[test]
+fn two_releases_of_one_song_side_by_side_are_kept_apart() {
+    let name = |item| Command::Name { item: song(item), title: "Low Tide".into(), artist: "Somebody".into() };
+    let mut t = Table::new();
+    t.feed(Input::Do(name('b')));
+    t.feed(Input::Do(name('a')));
+    t.load(song('a'), Some(song('b')));
+    let other = called('o', "Low Tide", "Somebody");
+    t.hear(json!({ "type": "track_changed", "item": other }));
+    t.hear(json!({ "type": "playback_state", "status": "playing", "item": other }));
+    t.at(0, 1.0);
+    t.wait(LENGTH / 2);
+    t.hear(json!({ "type": "playback_state", "status": "playing", "item": other }));
+    assert_eq!(t.told(), [Event::Started(song('a'))]);
+}
+
+#[test]
+fn another_address_belongs_to_one_song_only() {
+    let name = |item, title: &str| Command::Name { item: song(item), title: title.into(), artist: "Somebody".into() };
+    let other = || json!({ "type": "track_changed", "item": called('o', "Low Tide", "Somebody") });
+    // It follows a little early, and Soloist says so twice.
+    let mut t = Table::started('a', None);
+    t.feed(Input::Do(name('b', "Low Tide")));
+    t.feed(Input::Do(Command::SetNext(Some(song('b')))));
+    t.wait(LENGTH - 1_000);
+    t.hear(other());
+    t.hear(json!({ "type": "playback_changed", "status": "playing" }));
+    assert_eq!(t.told(), [Event::Started(song('b'))]);
+    // Then another one plays, and somebody goes back on a phone.
+    t.load(song('c'), None);
+    t.plays(song('c'));
+    t.wait(30_000);
+    t.told();
+    t.hear(other());
+    assert_eq!(t.told(), [Event::Started(song('o'))], "it is not taken for the song before");
+}
+
+#[test]
+fn nothing_goes_on_by_itself_after_a_pause() {
+    let mut t = Table::started('a', Some('b'));
+    t.wait(LENGTH - 100);
+    t.feed(Input::Do(Command::Pause));
+    t.paused();
+    t.sent();
+    t.wait(60_000);
+    assert_eq!((t.sent(), t.told()), (vec![], vec![]));
+    t.feed(Input::Do(Command::Play));
+    assert_eq!(t.sent(), ["play"]);
+    t.wait(LATE - 1);
+    assert_eq!(t.sent(), Vec::<String>::new());
+    t.wait(1);
+    assert_eq!(t.sent(), ["skip_next", "play"], "Soloist has forgotten it");
+}
+
+#[test]
+fn a_pause_counts_for_the_song_that_is_on_its_way() {
+    let waiting = || {
+        let mut t = Table::started('a', Some('b'));
+        t.wait(LENGTH);
+        t.plays(song('x'));
+        t.sent();
+        t.feed(Input::Do(Command::Pause));
+        assert_eq!(t.sent(), ["pause"], "the strange song is silent at once");
+        t
+    };
+    // Another plan does not start the music.
+    let mut t = waiting();
+    t.feed(Input::Do(Command::SetNext(Some(song('d')))));
+    t.sent();
+    t.plays(song('d'));
+    assert_eq!((t.sent(), t.told()), (vec!["pause".to_owned()], vec![Event::Started(song('d'))]));
+    // Neither does it while the connection is lost.
+    let mut t = waiting();
+    t.feed(Input::Lost { process: false });
+    t.feed(Input::Do(Command::SetNext(Some(song('d')))));
+    t.hear(json!({ "type": "auth_state", "logged_in": true, "is_active": true }));
+    t.feed(Input::Do(Command::SetNext(Some(song('e')))));
+    assert!(!t.sent().iter().any(|sent| sent.starts_with("play")), "also not once it is back");
+    t.feed(Input::Do(Command::Play));
+    assert_eq!(t.sent(), ["play e"]);
+    // Play asks for it once more, because Soloist has paused.
+    let mut t = waiting();
+    t.feed(Input::Do(Command::Play));
+    assert_eq!(t.sent(), ["play b"]);
+}

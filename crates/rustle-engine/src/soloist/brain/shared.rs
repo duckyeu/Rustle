@@ -141,7 +141,7 @@ impl Brain {
         self.ending = Ending::No;
         self.shared.passing = None;
         let until = self.ready().then_some(now + START_LIMIT);
-        self.wanted = Some(Wanted { uri, position, playing, until });
+        self.wanted = Some(Wanted { uri, position, playing, until, was_next: false });
         if !self.ready() {
             return;
         }

@@ -12,12 +12,14 @@ pub enum Repeat {
     One,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Queue {
     list: Vec<Track>,
     /// The playing order, as places in `list`.
     order: Vec<usize>,
     at: usize,
+    /// The song at this place was refused, so the list never comes back to it.
+    is_over: bool,
     /// Added by hand. Plays before the list goes on.
     added: VecDeque<Track>,
     current: Option<Track>,
@@ -36,7 +38,7 @@ impl Queue {
         self.seed = seed;
         self.list = list;
         self.order = (0..self.list.len()).filter(|&i| self.list[i].playable).collect();
-        self.at = 0;
+        (self.at, self.is_over) = (0, false);
         if self.shuffle {
             self.mix(start);
         } else if let Some(start) = start {
@@ -67,12 +69,35 @@ impl Queue {
 
     /// Something that started without this queue, for example from a phone.
     pub fn replace(&mut self, track: Track) {
-        (self.list, self.order, self.at) = (vec![track.clone()], vec![0], 0);
+        (self.list, self.order, self.at, self.is_over) = (vec![track.clone()], vec![0], 0, false);
         self.current = Some(track);
     }
 
     pub fn add(&mut self, track: Track) {
         self.added.push_back(track);
+    }
+
+    /// Takes a song out that turned out not to be playable. Everything else stays in its order.
+    /// The place where the list is stays too, until the queue moves on from it.
+    pub fn refuse(&mut self, uri: Uri) {
+        self.added.retain(|track| track.uri != uri);
+        let is_it = |place: usize| self.list[place].uri == uri;
+        let before = self.order.iter().take(self.at).filter(|&&place| is_it(place)).count();
+        self.is_over |= self.order.get(self.at).is_some_and(|&place| is_it(place));
+        let mut at = 0;
+        self.order.retain(|&place| {
+            at += 1;
+            !is_it(place) || at == self.at + 1
+        });
+        self.at -= before;
+    }
+
+    /// The list has moved on from this place. A song that was refused there disappears now.
+    fn left(&mut self, from: usize) {
+        if self.at != from && std::mem::take(&mut self.is_over) {
+            self.order.remove(from);
+            self.at -= usize::from(self.at > from);
+        }
     }
 
     pub fn remove_added(&mut self, index: usize) {
@@ -122,7 +147,8 @@ impl Queue {
     }
 
     fn after(&self) -> Option<&Track> {
-        let wrapped = || (self.repeat != Repeat::Off).then(|| self.order.first()).flatten();
+        let is_nothing_left = self.is_over && self.at == 0;
+        let wrapped = || (self.repeat != Repeat::Off && !is_nothing_left).then(|| self.order.first()).flatten();
         let place = || self.order.get(self.at + 1).or_else(wrapped);
         self.added.front().or_else(|| Some(&self.list[*place()?]))
     }
@@ -134,10 +160,16 @@ impl Queue {
         }
         let next = self.after()?.clone();
         if self.added.pop_front().is_none() {
-            self.at = if self.at + 1 < self.order.len() { self.at + 1 } else { 0 };
+            self.step();
         }
         self.current = Some(next.clone());
         Some(next)
+    }
+
+    fn step(&mut self) {
+        let from = self.at;
+        self.at = if from + 1 < self.order.len() { from + 1 } else { 0 };
+        self.left(from);
     }
 
     /// Goes straight to one of the songs that come next, counted over [`Self::added`] and
@@ -149,7 +181,8 @@ impl Queue {
         } else {
             let at = self.at + 1 + index - self.added.len();
             self.current = Some(self.list[*self.order.get(at)?].clone());
-            self.at = at;
+            let from = std::mem::replace(&mut self.at, at);
+            self.left(from);
         }
         self.current.clone()
     }
@@ -157,8 +190,11 @@ impl Queue {
     pub fn back(&mut self) -> Option<Track> {
         let here = self.order.get(self.at).map(|&i| &self.list[i]);
         // After a song that is not from the list, the one before it is where the list was.
-        if here.map(|track| track.uri) == self.current.as_ref().map(|track| track.uri) {
-            self.at = self.at.checked_sub(1)?;
+        // If that one was refused, it is the one before.
+        if self.is_over || here.map(|track| track.uri) == self.current.as_ref().map(|track| track.uri) {
+            let from = self.at;
+            self.at = from.checked_sub(1)?;
+            self.left(from);
         }
         self.current = self.order.get(self.at).map(|&i| self.list[i].clone());
         self.current.clone()
@@ -180,6 +216,7 @@ impl Queue {
             return true;
         }
         let is_it = |place: usize| self.order.get(place).is_some_and(|&i| self.list[i].uri == uri);
+        let from = self.at;
         let later = (self.at + 1..self.order.len()).find(|&place| is_it(place));
         if let Some(place) = later {
             self.at += 1;
@@ -191,6 +228,7 @@ impl Queue {
         } else if !is_it(self.at) {
             return false;
         }
+        self.left(from);
         self.current = self.order.get(self.at).map(|&i| self.list[i].clone());
         true
     }
@@ -205,7 +243,7 @@ impl Queue {
         if self.after().is_some_and(|next| waiting.iter().any(|track| track.uri == next.uri))
             && self.added.pop_front().is_none()
         {
-            self.at = if self.at + 1 < self.order.len() { self.at + 1 } else { 0 };
+            self.step();
         }
         waiting.into_iter().rev().for_each(|track| self.added.push_front(track));
     }
@@ -284,6 +322,57 @@ mod tests {
         assert!(queue.next().is_none());
         assert_eq!(queue.play(songs.clone(), Some(3), 1), Some(songs[4].clone()));
         assert!(queue.play(Vec::new(), None, 1).is_none() && queue.advance(true).is_none() && queue.back().is_none());
+    }
+
+    #[test]
+    fn a_refused_song_disappears_and_nothing_else_moves() {
+        let mut songs = list(6);
+        songs[4] = songs[1].clone();
+        let names = |places: &[usize]| places.iter().map(|&i| songs[i].name.to_string()).collect::<Vec<_>>();
+        let start = |at: usize| {
+            let mut queue = Queue::default();
+            queue.play(songs.clone(), Some(at), 1);
+            queue
+        };
+        // Before, at, and after the current one. Song 1 is there twice.
+        for (at, rest_) in [(0, vec![2, 3, 5]), (1, vec![2, 3, 5]), (2, vec![3, 5]), (4, vec![5]), (5, vec![])] {
+            let mut queue = start(at);
+            queue.refuse(songs[1].uri);
+            assert_eq!(rest(&mut queue), names(&rest_), "from {at}");
+        }
+        // The first song has no place before it.
+        let mut queue = start(0);
+        queue.add(songs[0].clone());
+        queue.refuse(songs[0].uri);
+        assert_eq!(queue.added().len(), 0);
+        assert_eq!(rest(&mut queue), names(&[1, 2, 3, 1, 5]));
+        // It does not come back when the list begins again, and alone it is not repeated.
+        let mut queue = start(0);
+        queue.repeat = Repeat::All;
+        queue.refuse(songs[0].uri);
+        assert_eq!(rest(&mut queue)[..7], names(&[1, 2, 3, 1, 5, 1, 2]));
+        let mut queue = Queue::default();
+        queue.play(songs[..1].to_vec(), Some(0), 1);
+        queue.repeat = Repeat::All;
+        queue.refuse(songs[0].uri);
+        assert!(queue.advance(true).is_none());
+        // Moving in other ways leaves the right song behind.
+        let mut queue = start(2);
+        queue.refuse(songs[2].uri);
+        assert_eq!(queue.jump(1).unwrap().uri, songs[1].uri);
+        assert_eq!(queue.back().unwrap().uri, songs[3].uri);
+        assert_eq!(queue.back().unwrap().uri, songs[1].uri);
+        let mut queue = start(2);
+        queue.add(songs[5].clone());
+        queue.refuse(songs[2].uri);
+        assert_eq!(queue.advance(true).unwrap().uri, songs[5].uri);
+        assert_eq!(queue.back().unwrap().uri, songs[1].uri, "not the one that was refused");
+        // One that is not from the list.
+        let mut queue = start(2);
+        queue.visit(songs[5].clone());
+        queue.refuse(songs[5].uri);
+        assert_eq!(rest(&mut queue), names(&[3, 1]));
+        Queue::default().refuse(songs[0].uri);
     }
 
     #[test]

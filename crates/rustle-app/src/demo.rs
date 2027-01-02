@@ -685,7 +685,7 @@ impl Silent {
                 self.next = next.filter(|next| !self.waiting.contains(next));
                 self.refill(tell);
             }
-            Command::Activate => {}
+            Command::Activate | Command::Name { .. } => {}
             Command::Share(role) => self.share(role, tell),
             Command::Enqueue(uri) => {
                 self.waiting.push_back(uri);
