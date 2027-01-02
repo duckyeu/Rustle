@@ -133,7 +133,8 @@ deleted except `Rustle-previous.exe`. The next build then takes minutes instead 
 
 `tools/account-check` is a workspace of its own that once asked whether Spotify unlocks songs.
 `tools/rustle-playback-check.exe` (source: `rustle-engine/examples/soloist_check.rs`) is where the owner
-enters the player's key. Do not run either of them.
+enters the player's key. Do not run either of them. Their `.exe` files exist only on the owner's computer, because they contain
+the name of the Windows user. The repository is public: nothing with that name or a private mail address may get into it.
 
 Inside `rustle-app/src`:
 

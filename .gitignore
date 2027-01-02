@@ -2,3 +2,6 @@
 
 /dist/*.old.exe
 /dist/*.new.exe
+# Built here, with the folders of the Windows user inside. They stay on this computer.
+/tools/rustle-playback-check.exe
+/tools/account-check/rustle-check.exe
